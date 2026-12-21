@@ -12,6 +12,7 @@ from bot.commands import reply_for, callback_for, keyboard_for_command
 from bot.config import Config
 from bot.plugins import PluginManager, PluginStateError
 from bot.settings import Settings, SettingsError
+from bot.panel import Panel
 from bot.orders import OrderStore, OrderMonitorError, fetch_sales, describe_order, order_button
 from bot.telegram_api import TelegramAPI, TelegramError
 
@@ -72,13 +73,15 @@ def flush_deliveries(store, settings, api, limit=30):
             continue
         button = order_button(order.order_id)
         markup = {'inline_keyboard': [[button]]} if button else None
+        if button and settings.role(uid)=='owner' and len(order.order_id)<=48:
+            markup['inline_keyboard'].append([{'text':'📦 Управлять заказом','callback_data':'ui:order:'+order.order_id}])
         if kind == 'paid':
             title = '🛒 Возможный оплаченный заказ — проверь на FunPay'
         else:
             old = previous_status or 'неизвестно'
             title = f'🔄 Статус заказа изменился: {old} → {order.status}'
         try:
-            api.send(uid, title + '\\n\\n' + describe_order(order), markup)
+            api.send(uid, title + '\n\n' + describe_order(order), markup)
         except TelegramError:
             LOG.warning('Уведомление о заказе не доставлено; повторим позднее')
             continue
@@ -239,6 +242,7 @@ def main():
                          args=(orders, settings, api, stop_event),
                          name='outlook-metadata-monitor', daemon=True).start()
     started_at = datetime.now(timezone.utc)
+    panel = Panel(config.admin_id, settings, orders, shop, plugins, started_at)
     while RUNNING:
         try:
             for update in api.updates(checkpoint.last_id + 1):
@@ -251,6 +255,10 @@ def main():
                     LOG.error('Блокировка обработки: %s', exc)
                     return 2
                 message = update.get('message') or {}
+                flow = panel.message(message)
+                if flow:
+                    api.send(message['from']['id'], *flow)
+                    continue
                 answer = shop.command(message) if shop else None
                 if answer is None:
                     answer = reply_for(message, config.admin_id, plugins, started_at,
@@ -262,13 +270,16 @@ def main():
                     api.send(chat_id, answer, buttons)
                 callback = update.get('callback_query') or {}
                 if callback:
-                    response = callback_for(callback, config.admin_id, plugins, started_at,
+                    response = panel.callback(callback) or callback_for(callback, config.admin_id, plugins, started_at,
                                             settings=settings, orders=orders, poll_now=poll_now)
                     if response:
                         text, buttons = response
                         chat_id = callback['from']['id']
                         try:
-                            api.edit(chat_id, callback['message']['message_id'], text, buttons)
+                            if (callback.get('data') or '').startswith('ui:reply:'):
+                                api.send(chat_id, text, buttons)
+                            else:
+                                api.edit(chat_id, callback['message']['message_id'], text, buttons)
                         except (KeyError, TelegramError):
                             api.send(chat_id, text, buttons)
                     if isinstance(callback.get('id'), str):
