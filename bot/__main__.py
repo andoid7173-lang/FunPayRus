@@ -225,8 +225,15 @@ def main():
     shop = start(orders, config.admin_id, api, stop_event)
     def poll_now():
         return poll_orders_once(orders, settings, api, guard=poll_guard)
-    threading.Thread(target=monitor_orders, args=(orders, settings, api, stop_event, poll_guard),
-                     name='funpay-orders-readonly', daemon=True).start()
+    order_thread = threading.Thread(
+        target=monitor_orders, args=(orders, settings, api, stop_event, poll_guard),
+        name='funpay-orders-readonly', daemon=True)
+    order_thread.start()
+
+    def stop_monitor():
+        stop_event.set()
+        order_thread.join(timeout=15)
+
     if os.environ.get('MAIL_CLIENT_ID'):
         threading.Thread(target=monitor_outlook,
                          args=(orders, settings, api, stop_event),
@@ -240,6 +247,7 @@ def main():
                     if not checkpoint.mark(uid):
                         continue
                 except CheckpointError as exc:
+                    stop_monitor()
                     LOG.error('Блокировка обработки: %s', exc)
                     return 2
                 message = update.get('message') or {}
@@ -271,7 +279,7 @@ def main():
         except Exception as exc:
             LOG.error('Ошибка обработки события: %s', type(exc).__name__)
             time.sleep(2)
-    stop_event.set()
+    stop_monitor()
     LOG.info('FunPay Rust остановлен')
     return 0
 
