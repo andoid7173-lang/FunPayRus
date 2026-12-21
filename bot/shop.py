@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from bot.stock import StockStore
+from bot.inbox import card, sales_page
 from bot.order_audit import AuditStore
 
 HELP = (
@@ -77,12 +78,51 @@ class Shop:
         self.refresh = 0
         self.products = cfg.get("products", {})
         self.errors = {}
+        self.last_chat_poll = 0
+        self.chat_delay = 8
+        self.failed_nodes = {}
+        self.can_connect = True
         with self.stock.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS shop_chats(
+                  node INTEGER PRIMARY KEY, peer INTEGER, name TEXT, seen INTEGER);
                 CREATE TABLE IF NOT EXISTS shop_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS shop_ledger(
                   id TEXT PRIMARY KEY, gross INTEGER, cost INTEGER, fee INTEGER, expense INTEGER);
             """)
+
+        self.available = {k for k in FLAGS if k != "chat" and cfg.get(k)}
+        for flag in self.available:
+            if self.state("paused:" + flag):
+                self.cfg[flag] = False
+        override = self.state("inbox:enabled")
+        if override:
+            self.cfg["chat"] = override == 1
+
+    def set_module(self, flag, enabled):
+        if flag not in self.available:
+            raise ValueError()
+        self.state("paused:" + flag, int(not enabled))
+        self.cfg[flag] = enabled
+
+    def toggle_chat(self, enabled):
+        if enabled and not self.can_connect:
+            return (
+                "Проверь Golden Key и установку python3-bs4 и python3-requests на VPS."
+            )
+        self.state("inbox:enabled", 1 if enabled else 2)
+        self.cfg["chat"] = enabled
+        return (
+            "Уведомления о чатах включены."
+            if enabled
+            else "Чаты и автоответы приостановлены."
+        )
+
+    def recent_chats(self):
+        with self.stock.connect() as db:
+            return db.execute(
+                "SELECT node,name FROM shop_chats ORDER BY seen DESC LIMIT 8"
+            ).fetchall()
 
     def state(self, key, value=None):
         with self.stock.connect() as db:
@@ -156,6 +196,8 @@ class Shop:
             if cmd in ("/finance", "/sale", "/expense", "/reverse"):
                 return self.ledger(cmd, parts[1:])
             flag = {"/answer": "chat", "/prices": "prices", "/verify": "delivery"}[cmd]
+            if not self.can_connect:
+                return "Проверь подключение магазина на VPS."
             if not self.cfg.get(flag):
                 return "Модуль выключен на VPS: " + flag
             if cmd == "/answer":
@@ -237,45 +279,69 @@ class Shop:
                 lines.append(sku + " · нет совпадений")
         return "\n".join(lines)[:3800] or "Нет товаров."
 
-    def chats(self, now):
+    def chats(self, now, web=None):
         from bot.shop_api import html
 
+        web = web or self.web
         answers = {
             k.casefold().strip(): v for k, v in self.cfg.get("answers", {}).items()
         }
-        for node, name in self.web.chats():
-            peer, messages = self.web.history(node)
-            key = f"last:{node}"
-            last = self.state(key)
-            self.state(f"peer:{node}", peer)
-            # Do not export chat archives on first sight.
-            for msg in (messages if last else messages[-1:]):
-                mid = int(msg["id"])
-                if mid <= last:
-                    continue
-                if int(msg["author"]) == peer:
+        nodes = dict(web.chats())
+        nodes.update(self.failed_nodes)
+        snapshot = False
+        for node, name in nodes.items():
+            if not self.cfg.get("chat"):
+                return
+            try:
+                peer, messages = web.history(node)
+                key = f"last:{node}"
+                last = self.state(key)
+                if self.state(f"peer:{node}") not in (0, peer):
+                    raise ValueError("Peer changed")
+                self.state(f"peer:{node}", peer)
+                for msg in (messages if last else messages[-1:]):
+                    mid = int(msg["id"])
+                    if mid <= last:
+                        continue
+                    if int(msg["author"]) != peer:
+                        self.state(key, mid)
+                        continue
                     body = html(msg["html"]).select_one(".message-text")
                     text = body.get_text() if body else "[вложение]"
-                    self.notify(
-                        f"FunPay · {name[:60]} · {node}\n{text[:3000]}\n/answer {node} текст"
-                    )
+                    if snapshot is False:
+                        try:
+                            snapshot = sales_page(web)
+                        except Exception:
+                            snapshot = None
+                    if not self.cfg.get("chat"):
+                        return
+                    with self.stock.connect() as db:
+                        db.execute(
+                            "INSERT OR REPLACE INTO shop_chats VALUES(?,?,?,?)",
+                            (node, peer, name[:70], now),
+                        )
+                    self.notify(*card(node, peer, name, text, snapshot))
                     self.state(key, mid)
                     reply = answers.get(text.strip().casefold())
                     if (
-                        self.cfg.get("faq")
+                        self.cfg.get("chat")
+                        and self.cfg.get("faq")
                         and body
                         and reply
                         and msg is messages[-1]
                         and now - self.state(f"faq:{node}") >= 300
                     ):
                         self.state(f"faq:{node}", now)
-                        self.web.send(node, reply)
-                else:
-                    self.state(key, mid)
+                        web.send(node, reply)
+                self.failed_nodes.pop(node, None)
+            except Exception:
+                self.failed_nodes[node] = name
+        if self.failed_nodes:
+            raise ValueError("Some chats unavailable")
+        self.last_chat_poll = now
+        self.chat_delay = 8
 
     def scheduled(self, now):
-        if self.cfg.get("chat"):
-            self.attempt("Чаты", lambda: self.chats(now))
         for sku, p in self.products.items():
             if self.cfg.get("stock") and p.get("disable_empty") is True:
                 key = "off:" + str(p["lot"])
@@ -317,10 +383,19 @@ class Shop:
             if urgent or time.time() - self.errors.get(label, 0) > 600:
                 self.errors[label] = time.time()
                 try:
-                    self.notify(
-                        label
-                        + " — ошибка. Проверь FunPay и резерв вручную перед повтором."
-                    )
+                    if label == "Чаты":
+                        self.notify(
+                            "Ошибка опроса чатов. Проверь FunPay и seller в shop.json. Повторю автоматически."
+                        )
+                    elif label == "Вход FunPay":
+                        self.notify(
+                            "Ошибка входа магазина. Проверь подключение FunPay и seller в настройках."
+                        )
+                    else:
+                        self.notify(
+                            label
+                            + " — ошибка. Проверь результат в FunPay перед повтором."
+                        )
                 except Exception:
                     pass
 
@@ -330,9 +405,15 @@ class Shop:
             self.notify("Команда просрочена.")
             return
         parts = text.split()
+        flag = {"/verify": "delivery", "/prices": "prices", "/answer": "chat"}[parts[0]]
+        if not self.cfg.get(flag):
+            self.notify("Операция отменена. Модуль приостановлен.")
+            return
         if parts[0] == "/answer":
             node = int(parts[1])
-            if self.web.history(node)[0] != self.state(f"peer:{node}"):
+            if not self.cfg.get("chat") or self.web.history(node)[0] != self.state(
+                f"peer:{node}"
+            ):
                 raise ValueError()
             self.web.send(node, text.split(None, 2)[2])
             self.notify(f"Ответ отправлен в чат {node}.")
@@ -341,15 +422,42 @@ class Shop:
         else:
             self.notify(self.prices())
 
+    def run_inbox(self, stop):
+        """Use a separate session so price lookups cannot stall notifications."""
+        from bot.shop_api import Web
+
+        web = None
+        refresh = 0
+        while not stop.is_set():
+            if not self.cfg.get("chat"):
+                stop.wait(1)
+                continue
+
+            def check():
+                nonlocal web, refresh
+                if time.monotonic() >= refresh:
+                    web = Web(self.cfg.get("seller"))
+                    refresh = time.monotonic() + 1800
+                self.chats(int(time.time()), web)
+
+            self.chat_delay = min(120, self.chat_delay * 2)
+            self.attempt("Чаты", check)
+            stop.wait(self.chat_delay)
+
     def run(self, stop):
         from bot.shop_api import Web
 
         next_poll = 0
         while not stop.is_set():
+            if self.jobs.empty() and not (
+                self.cfg.get("stock") or self.cfg.get("raise")
+            ):
+                stop.wait(1)
+                continue
             if time.time() >= self.refresh:
 
                 def login():
-                    self.web = Web(self.cfg["seller"])
+                    self.web = Web(self.cfg.get("seller"))
                     self.refresh = time.time() + 1800
 
                 self.attempt("Вход FunPay", login)
@@ -369,21 +477,30 @@ class Shop:
 
 
 def start(orders, owner, api, stop):
-    def notify(text):
-        api.send(owner, text)
+    def notify(text, buttons=None):
+        api.send(owner, text, buttons)
 
     path = Path("/etc/funpayrus/shop.json")
     try:
         cfg = json.loads(path.read_text()) if path.exists() else {}
         shop = Shop(orders, owner, notify, cfg)
-        if any(cfg.get(k) for k in FLAGS):
+        try:
             from bot.shop_api import Web
 
-            if not os.getenv("FUNPAY_GOLDEN_KEY"):
-                raise ValueError()
+            shop.can_connect = bool(os.getenv("FUNPAY_GOLDEN_KEY"))
+        except ImportError:
+            shop.can_connect = False
+        if shop.can_connect:
+            threading.Thread(
+                target=shop.run_inbox, args=(stop,), daemon=True, name="inbox"
+            ).start()
             threading.Thread(
                 target=shop.run, args=(stop,), daemon=True, name="shop"
             ).start()
+        elif any(cfg.get(k) for k in FLAGS):
+            notify(
+                "Нет подключения магазина. Проверь Golden Key и пакеты python3-bs4, python3-requests."
+            )
         return shop
     except Exception:
         try:
