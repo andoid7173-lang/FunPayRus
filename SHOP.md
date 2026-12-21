@@ -54,9 +54,16 @@ sudo systemctl start funpayrus
 ```bash
 cd /opt/funpayrus
 sudo bash scripts/configure_funpay.sh
-sudo systemctl restart funpayrus
 sudo systemctl status funpayrus --no-pager
 ```
+
+Скрипт перезапускает службу и применяет текущие настройки магазина. Дождись завершения выдач перед перезапуском. Если ключ уже вводили, а /funpay пишет, что бот его не получил, выполни на VPS без повторного ввода
+
+```bash
+sudo bash /opt/funpayrus/scripts/configure_funpay.sh --apply
+```
+
+Команда проверит формат сохранённого файла и подключит его к старой службе systemd при необходимости. При отсутствии файла запусти скрипт без --apply. Проверь /diagnostics и /funpay. Если бот по-прежнему не видит ключ, убедись, что Telegram-бот запущен именно службой funpayrus на этом сервере. Отдельно запущенный процесс Python и Docker не получают настройки этой службы. Не публикуй файл funpay.env, переменные окружения или ключ.
 
 В Telegram проверь /funpay и включи /orders on. Открой /orders. Существующий монитор видит только первую страницу продаж. Первый снимок заполняет /queue без уведомлений о старых заказах.
 
