@@ -1,0 +1,29 @@
+{
+  "seller": 12345678,
+  "chat": false,
+  "faq": false,
+  "delivery": false,
+  "raise": false,
+  "interval": 3600,
+  "prices": false,
+  "stock": false,
+  "answers": {
+    "привет": "Здравствуйте! Какой товар вас интересует?",
+    "как получить товар?": "После проверки платежа код придёт сюда, в чат FunPay."
+  },
+  "products": {
+    "GAMEKEY": {
+      "lot": 111111,
+      "node": 222222,
+      "game": 333333,
+      "disable_empty": false,
+      "title": "Ключ игры, 1 шт.",
+      "match": "Ключ игры",
+      "amount": "500 ₽",
+      "floor": "450",
+      "gross": "500",
+      "cost": "300",
+      "fee": "25"
+    }
+  }
+}
