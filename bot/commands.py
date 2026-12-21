@@ -32,28 +32,36 @@ def allowed(message, admin_id, settings=None):
             chat.get('type') == 'private' and chat.get('id') == uid)
 
 
+def btn(text, data):
+    return {'text': text, 'callback_data': data}
+
+
+def keyboard(*rows):
+    return {'inline_keyboard': list(rows) + [[btn('🏠 Главное меню', 'm:home')]]}
+
+
 def menu(role='owner'):
-    rows = [
-        [{'text': '📊 Статус', 'callback_data': 'm:status'},
-         {'text': '🩺 Диагностика', 'callback_data': 'm:diagnostics'}],
-        [{'text': '🔑 FunPay (тест)', 'callback_data': 'm:funpay'},
-         {'text': '🎭 Демо', 'callback_data': 'm:demo'}],
-        [{'text': '🔔 Уведомления', 'callback_data': 'm:notifications'},
-         {'text': '🧭 Настройка', 'callback_data': 'm:setup'}],
-    ]
-    if role in ('owner', 'admin'):
-        rows.append([{'text': '📦 Заказы (тест)', 'callback_data': 'm:orders'},
-                     {'text': '🗂 Очередь проверки', 'callback_data': 'm:queue'}])
+    rows = []
     if role == 'owner':
-        rows.append([{'text': '📚 Склад', 'callback_data': 'm:stock'},
-                     {'text': '📈 Сводка', 'callback_data': 'm:stats'}])
-        rows.append([{'text': '🔔 Остатки', 'callback_data': 'm:lowstock'},
-                     {'text': '✉️ Платформы', 'callback_data': 'm:platforms'}])
-        rows.append([{'text': '👥 Администраторы', 'callback_data': 'm:admins'},
-                     {'text': '🧩 Плагины', 'callback_data': 'm:plugins'}])
-    rows.append([{'text': '🏓 Связь', 'callback_data': 'm:ping'},
-                 {'text': '🏠 Главная', 'callback_data': 'm:home'}])
+        rows = [[btn('💬 Чаты покупателей', 'ui:chats')],
+                [btn('📦 Заказы', 'm:orders'), btn('📚 Склад', 'm:stock')],
+                [btn('💰 Финансы', 'ui:finance'), btn('⚡ Автоматизация', 'ui:auto')]]
+    elif role == 'admin':
+        rows = [[btn('📦 Заказы', 'm:orders'), btn('🗂 Очередь', 'm:queue')]]
+    rows.append([btn('⚙️ Настройки', 'm:settings')])
     return {'inline_keyboard': rows}
+
+
+def preferences(role):
+    rows = [[btn('🔔 Уведомления', 'm:notifications'), btn('🧭 Настройка', 'm:setup')],
+            [btn('📊 Статус', 'm:status'), btn('🩺 Диагностика', 'm:diagnostics')]]
+    if role in ('owner', 'admin'):
+        rows.insert(0, [btn('🔑 Проверить FunPay', 'm:funpay'), btn('🔔 Тест', 'm:testalert')])
+    if role == 'owner':
+        rows.extend([[btn('👥 Доступ', 'm:admins'), btn('🧩 Плагины', 'm:plugins')],
+                     [btn('✉️ Почта и платформы', 'm:platforms')]])
+    rows.append([btn('🎭 Демо', 'm:demo'), btn('🏓 Проверить связь', 'm:ping')])
+    return keyboard(*rows)
 
 
 def alerts_menu(settings, user_id):
@@ -64,7 +72,9 @@ def alerts_menu(settings, user_id):
         orders = settings.order_alert_enabled(user_id)
         rows.append([{'text': ('✅ ' if orders else '⚪ ') + 'Новые оплаченные заказы',
                       'callback_data': 'a:orders'}])
-    rows.append([{'text': '⬅️ Главное меню', 'callback_data': 'm:home'}])
+    if settings and settings.role(user_id)=='owner':
+        rows.append([btn('💬 Уведомления из чатов','ui:chats')])
+    rows.append([btn('🏠 Главное меню','m:home')])
     return {'inline_keyboard': rows}
 
 
@@ -84,6 +94,9 @@ def orders_menu(settings, uid, orders=None):
                     rows.append([button])
         except OrderMonitorError:
             pass  # Keep the section usable if SQLite is temporarily unavailable.
+    if settings and settings.role(uid) in ('owner', 'admin'):
+        rows.append([btn('🗂 Очередь', 'm:queue'), btn('🔎 Поиск', 'ui:find')])
+        rows.append([btn('🔔 Уведомления', 'm:notifications')])
     rows.append([{'text': '⚡ Проверить сейчас', 'callback_data': 'o:check'}])
     rows.append([{'text': '🔄 Обновить экран', 'callback_data': 'm:orders'}])
     rows.append([{'text': '⬅️ Назад', 'callback_data': 'm:home'}])
@@ -94,7 +107,7 @@ def orders_screen(settings, orders):
     if not settings or orders is None:
         return '📦 Хранилище заказов не настроено.'
     enabled = settings.monitor_enabled()
-    result = ['📦 Заказы FunPay — тест только на чтение',
+    result = ['📦 Заказы FunPay',
               'Мониторинг: ' + ('✅ включён' if enabled else '⏸ выключен'),
               'Первый успешный опрос сохраняет историю без уведомлений.',
               'Опрос: примерно каждые 30 секунд, только первая страница продаж.']
@@ -115,9 +128,9 @@ def orders_screen(settings, orders):
         result.append(f'Ручная проверка: {pending} в очереди; см. /queue.')
     except OrderMonitorError:
         result.append('Очередь проверки временно недоступна.')
-    result.append('Для владельца: /orders on или /orders off.\n'
-                  'Уведомления включаются отдельно в 🔔 Уведомления.\n'
-                  'Никаких сообщений покупателям и автовыдачи.')
+    result.append('Мониторинг переключает владелец.\n'
+                  'Уведомления о продажах включаются отдельно.\n'
+                  'Проверяй оплату перед выдачей.')
     return '\n'.join(result)[:3800]
 
 
@@ -137,12 +150,8 @@ def review_screen(settings, orders):
             lines.append(f'#{item.order_id} · {item.description[:65] or "Без описания"}')
     else:
         lines.append('Активных заявок нет.')
-    lines.extend(['', '1. Открой заказ на официальном сайте FunPay.',
-                  '2. Проверь оплату, условия заказа и отсутствие возврата.',
-                  '3. Самостоятельно выполни заказ.',
-                  '4. После исполнения: /queue done НОМЕР_ЗАКАЗА',
-                  'Команда только сохраняет отметку в SQLite.',
-                  'Сообщений или товаров покупателю бот НЕ отправляет.'])
+    lines.extend(['', 'Открой заказ на FunPay и проверь оплату, количество и возвраты.',
+                  'Владелец может выбрать «Управлять» для резерва или выдачи.'])
     return '\n'.join(lines)[:3800]
 
 
@@ -153,7 +162,10 @@ def review_menu(settings, uid, orders):
             for order in orders.pending_reviews(limit=5):
                 button = order_button(order.order_id)
                 if button:
-                    rows.append([button])
+                    row = [button]
+                    if settings.role(uid) == 'owner' and len(order.order_id) <= 48:
+                        row.append(btn('Управлять', 'ui:order:' + order.order_id))
+                    rows.append(row)
         except OrderMonitorError:
             pass
     rows.append([{'text': '📦 Все заказы', 'callback_data': 'm:orders'}])
@@ -175,11 +187,7 @@ def stock_screen(orders):
                      f'выдано {states["issued"]}, списано {states["void"]}')
     if not data:
         lines.append('Склад пуст. Добавь товары через SSH; не в Telegram.')
-    lines.extend(['', '/stock reserve ID SKU — зарезервировать код после ручной проверки оплаты',
-                  '/stock issue ID — отметить самостоятельную выдачу покупателю',
-                  '/stock void ID — окончательно списать резерв',
-                  '/verify ID — отметить проверку оплаты на FunPay',
-                  '/audit ID — последние события заказа без секретов',
+    lines.extend(['', 'Для резерва и выдачи выбери «По заказу».',
                   'Код товара бот никогда не показывает в Telegram.',
                   'SSH: sudo -u funpayrus python3 -m bot.stock_cli add SKU'])
     return '\n'.join(lines)[:3800]
@@ -327,25 +335,7 @@ def reply_for(message, admin_id, plugins, started_at,
     role = role_for(uid, admin_id, settings)
 
     if command in ('start', 'help', 'menu'):
-        return (f'🐱 FunPay Rust v{__version__}\n\n'
-                f'Твоя роль: {role}\n\n'
-                '/status — состояние\n/diagnostics — диагностика VPS\n'
-                '/notifications — центр уведомлений\n/demo — демо-режим\n'
-                '/setup — мастер настройки\n/funpay — тест соединения\n'
-                + ('/orders — мониторинг продаж (только чтение)\n'
-                   '/queue — ручная проверка и учёт выполнения\n' if role in ('owner', 'admin') else '')
-                + ('/stock — склад и резервирование кодов\n'
-                   '/verify — ручная проверка оплаты\n'
-                   '/audit — журнал действий\n'
-                   '/stats — сводка локальных наблюдений\n'
-                   '/lowstock — контроль остатков\n'
-                   '/platforms — центр платформ\n'
-                   '/mailstatus — безопасный статус Outlook\n'
-                   '/mailalerts on|off — мониторинг почты\n'
-                   '/mailconnect — инструкция OAuth на VPS\n'
-                   '/note — заметка по заказу\n' if role == 'owner' else '')
-                + ('/admins — управление доступом\n/plugins — плагины\n' if role == 'owner' else '')
-                + '\n⚠️ Автовыдача и отправка сообщений покупателям отключены.')
+        return f'🐱 FunPay Rust · {__version__}\n\nВыбери раздел магазина.'
     if command == 'status':
         seconds = max(0, int((datetime.now(timezone.utc) - started_at).total_seconds()))
         return (f'✅ FunPay Rust v{__version__} работает\n'
@@ -636,15 +626,27 @@ def keyboard_for_command(text, plugins, settings=None, user_id=None, owner_id=No
         return orders_menu(settings, user_id, orders)
     if command == '/queue':
         return review_menu(settings, user_id, orders)
-    if command == '/stock':
-        return {'inline_keyboard': [[{'text': '🗂 Очередь', 'callback_data': 'm:queue'}],
-                                    [{'text': '🏠 Главное меню', 'callback_data': 'm:home'}]]}
+    if role_for(user_id, owner_id, settings) == 'owner':
+        if command in ('/stock', '/lowstock'):
+            return keyboard([btn('🗂 Очередь','m:queue'), btn('🔔 Остатки','m:lowstock')],
+                            [btn('Изменить порог','ui:threshold'), btn('По заказу','ui:lookup')])
+        if command == '/admins':
+            return keyboard([btn('Добавить зрителя','ui:viewer'),btn('Добавить админа','ui:admin')],
+                            [btn('Отозвать доступ','ui:remove')])
+        if command in ('/platforms','/mailstatus','/mailconnect','/mailalerts'):
+            return keyboard([btn('Статус Outlook','m:mailstatus'),btn('Подключение','m:mailconnect')],
+                            [btn('Включить','m:mailon'),btn('Выключить','m:mailoff')],
+                            [btn('Тест','m:mailtest'),btn('Отключение','m:maildisconnect')])
+        if command in ('/shop','/finance'):
+            return keyboard([btn('💰 Финансы','ui:finance'),btn('⚡ Автоматизация','ui:auto')])
     if command == '/findorder' and orders and settings and settings.role(user_id) in ('owner', 'admin'):
         return {'inline_keyboard': [[b] for b in (
             order_button(o.order_id) for o in orders.find(text.partition(' ')[2])
         ) if b] + [[{'text': '⬅️ Назад', 'callback_data': 'm:orders'}]]}
     if command in ('/stats', '/lowstock', '/platforms', '/mailstatus', '/mailalerts', '/mailconnect'):
         return {'inline_keyboard': [[{'text': '🏠 Главное меню', 'callback_data': 'm:home'}]]}
+    if command in ('/status','/diagnostics','/funpay','/demo','/setup','/ping','/testalert'):
+        return preferences(role_for(user_id, owner_id, settings))
     return menu(role_for(user_id, owner_id, settings))
 
 
@@ -656,7 +658,12 @@ def callback_for(callback, admin_id, plugins, started_at,
     uid = check['from']['id']
     role = role_for(uid, admin_id, settings)
     data = callback.get('data')
-    sections = {'m:home': '/start', 'm:help': '/start', 'm:status': '/status',
+    if data == 'm:settings':
+        return '⚙️ Настройки и доступ', preferences(role)
+    sections = {'m:testalert':'/testalert','m:mailstatus':'/mailstatus',
+                'm:mailon':'/mailalerts on','m:mailoff':'/mailalerts off',
+                'm:mailtest':'/mailtest','m:maildisconnect':'/maildisconnect',
+                'm:mailconnect':'/mailconnect','m:home': '/start', 'm:help': '/start', 'm:status': '/status',
                 'm:ping': '/ping', 'm:funpay': '/funpay',
                 'm:plugins': '/plugins', 'm:diagnostics': '/diagnostics',
                 'm:setup': '/setup', 'm:demo': '/demo',
