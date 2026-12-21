@@ -1,2 +1,2 @@
 """FunPay Rust Telegram admin bot."""
-__version__ = "0.3.8b1"
+__version__ = "0.4.0b1"
