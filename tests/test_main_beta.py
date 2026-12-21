@@ -34,7 +34,9 @@ class FakeTelegram:
 
 
 class TestService(unittest.TestCase):
-    def test_resumed_restart_does_not_repeat_action(self):
+    @patch.dict("os.environ", {}, clear=True)
+    @patch("bot.shop.start", return_value=None)
+    def test_resumed_restart_does_not_repeat_action(self, _shop):
         with tempfile.TemporaryDirectory() as tmp:
             old_dir = service.STATE_DIR
             old_running = service.RUNNING
