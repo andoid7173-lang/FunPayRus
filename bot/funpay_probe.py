@@ -8,6 +8,7 @@ import html
 from html.parser import HTMLParser
 import json
 import os
+from pathlib import Path
 import re
 import ssl
 import time
@@ -103,21 +104,52 @@ def verify(golden_key, opener=None, timeout=10, user_agent=None):
         raise ProbeError("Авторизация не подтверждена: изменился ответ сайта или ключ недействителен") from None
 
 
+def key_status(env=None):
+    """Distinguish a missing environment variable from a pending restart."""
+    if env is None:
+        env = os.environ
+        if not env.get("FUNPAY_GOLDEN_KEY"):
+            try:
+                if Path("/etc/funpayrus/funpay.env").is_file():
+                    return "pending"
+            except OSError:
+                return "unreadable"
+    key = env.get("FUNPAY_GOLDEN_KEY")
+    if not key:
+        return "missing"
+    return "loaded" if isinstance(key, str) and _KEY.fullmatch(key) else "invalid"
+
+
+KEY_LABELS = {
+    "loaded": "ключ загружен, проверка входа через /funpay",
+    "missing": "ключ не указан в окружении бота",
+    "pending": "файл funpay.env есть, но бот не получил ключ",
+    "unreadable": "нет доступа к настройкам funpay.env",
+    "invalid": "ключ загружен с ошибкой формата",
+}
+
+
+def key_help(state):
+    option = " --apply" if state in ("pending", "unreadable") else ""
+    return ("🔑 FunPay: " + KEY_LABELS[state] + ".\n"
+            "Выполни локально на VPS бота в терминале SSH:\n"
+            "sudo bash /opt/funpayrus/scripts/configure_funpay.sh" + option +
+            "\nЗатем проверь /funpay. Не отправляй ключ в Telegram.")
+
+
 def status_from_environment(env=None, opener=None):
     """Never expose the key or raw upstream exception text."""
+    state = key_status(env)
+    if state != "loaded":
+        return key_help(state)
     env = os.environ if env is None else env
-    key = env.get("FUNPAY_GOLDEN_KEY", "")
-    if not key:
-        return ("🔑 FunPay пока не подключён.\n"
-                "Настройте Golden Key локально на VPS командой:\n"
-                "sudo bash scripts/configure_funpay.sh\n"
-                "Не отправляйте ключ в Telegram.")
+    key = env["FUNPAY_GOLDEN_KEY"]
     if opener is None and time.monotonic() < _CACHE["until"]:
         return _CACHE["response"]
     try:
         result = verify(key, opener=opener, user_agent=env.get("FUNPAY_USER_AGENT"))
     except ProbeError as exc:
-        result = "⚠️ FunPay: " + str(exc)
+        result = "⚠️ FunPay: ключ загружен. " + str(exc)
     if opener is None:
         _CACHE["response"] = result  # cache contains no Golden Key
         _CACHE["until"] = time.monotonic() + 60
