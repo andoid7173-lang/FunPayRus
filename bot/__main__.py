@@ -135,7 +135,7 @@ def monitor_orders(store, settings, api, stop_event, guard=None):
             if failures >= 3 and not warned:
                 try:
                     api.send(settings.owner_id, '⚠️ Мониторинг FunPay: три проверки подряд завершились ошибкой. '
-                             'Открой /orders для диагностики. Покупателям ничего не отправлялось.')
+                             'Открой /orders для диагностики. Проверь статусы вручную.')
                     warned = True
                 except TelegramError:
                     LOG.warning('Предупреждение о сбое FunPay не доставлено')
@@ -221,6 +221,8 @@ def main():
             LOG.warning('Не удалось доставить уведомление об автозапуске (chat id скрыт)')
     stop_event = threading.Event()
     poll_guard = PollGuard()
+    from bot.shop import start
+    shop = start(orders, config.admin_id, api, stop_event)
     def poll_now():
         return poll_orders_once(orders, settings, api, guard=poll_guard)
     threading.Thread(target=monitor_orders, args=(orders, settings, api, stop_event, poll_guard),
@@ -241,8 +243,10 @@ def main():
                     LOG.error('Блокировка обработки: %s', exc)
                     return 2
                 message = update.get('message') or {}
-                answer = reply_for(message, config.admin_id, plugins, started_at,
-                                   settings=settings, orders=orders, poll_now=poll_now)
+                answer = shop.command(message) if shop else None
+                if answer is None:
+                    answer = reply_for(message, config.admin_id, plugins, started_at,
+                                       settings=settings, orders=orders, poll_now=poll_now)
                 if answer:
                     chat_id = message['from']['id']
                     buttons = keyboard_for_command(message.get('text', ''), plugins,
