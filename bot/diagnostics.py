@@ -4,9 +4,11 @@ from pathlib import Path
 import shutil
 import sys
 
+from bot.funpay_probe import KEY_LABELS, key_status
+
 
 def report(plugins, settings=None, state_dir=Path('/var/lib/funpayrus'), env=None):
-    env = os.environ if env is None else env
+    state = key_status(env)
     state_dir = Path(state_dir)
     try:
         free = shutil.disk_usage(state_dir if state_dir.exists() else '/').free // (1024 ** 3)
@@ -19,10 +21,9 @@ def report(plugins, settings=None, state_dir=Path('/var/lib/funpayrus'), env=Non
         storage = 'недоступно'
     errors = len(getattr(plugins, 'errors', []))
     external = 'разрешены вручную' if getattr(plugins, 'allow_external', False) else 'отключены'
-    configured = bool(env.get('FUNPAY_GOLDEN_KEY'))
     return ('🩺 FunPay Rust — диагностика\n\n'
             '✅ Telegram: бот отвечает (это не внешний мониторинг)\n'
-            f'🔑 FunPay: {"ключ настроен, связь не проверялась" if configured else "ключ не указан"}\n'
+            f'🔑 FunPay: {KEY_LABELS[state]}\n'
             f'💾 Хранилище: {storage}\n'
             f'💽 Диск: {disk}\n'
             f'🐍 Python: {sys.version_info.major}.{sys.version_info.minor}\n'
@@ -33,18 +34,18 @@ def report(plugins, settings=None, state_dir=Path('/var/lib/funpayrus'), env=Non
 
 
 def setup_summary(settings=None, env=None):
-    env = os.environ if env is None else env
+    state = key_status(env)
     total = len(settings.list_admins()) if settings else 1
-    golden = bool(env.get('FUNPAY_GOLDEN_KEY'))
+    monitoring = settings and settings.monitor_enabled()
     return ('🧭 FunPay Rust — мастер настройки\n\n'
             '✅ Telegram: запущен\n'
             f'✅ Пользователей с доступом: {total}\n'
-            f'{"✅" if golden else "⚪"} FunPay Golden Key: {"указан" if golden else "не настроен"}\n'
-            '⚪ Заказы: ещё не подключены\n'
+            f'🔑 FunPay Golden Key: {KEY_LABELS[state]}\n'
+            f'📦 Мониторинг заказов: {"включён" if monitoring else "выключен (/orders on)"}\n'
             '⚪ Каталог плагинов: в разработке\n\n'
             '🔐 Чтобы настроить Golden Key, используйте только терминал VPS:\n'
-            'sudo bash /opt/funpayrus/scripts/configure_funpay.sh\n'
-            'После изменения ключа потребуется автоматический перезапуск службы.\n'
+            f'sudo bash /opt/funpayrus/scripts/configure_funpay.sh{" --apply" if state in ("pending", "unreadable") else ""}\n'
+            'После изменения ключа скрипт перезапустит службу.\n'
             'Другие настройки ниже применяются без перезапуска.')
 
 
