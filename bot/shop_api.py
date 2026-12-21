@@ -23,6 +23,7 @@ class Web:
     def __init__(self, seller):
         self.seller = seller
         self.session = requests.Session()
+        self.session.trust_env = False
         self.session.cookies.set(
             "golden_key", os.environ["FUNPAY_GOLDEN_KEY"], domain="funpay.com", path="/"
         )
@@ -46,9 +47,11 @@ class Web:
     def page(self, path):
         page = self.request(path, ajax=False)
         app = json.loads(page.body["data-app-data"])
-        require(
-            int(app["userId"]) == self.seller and page.select_one(".user-link-name")
-        )
+        uid = int(app["userId"])
+        require(uid > 0 and page.select_one(".user-link-name"))
+        if self.seller is None:
+            self.seller = uid
+        require(uid == self.seller)
         self.token = app["csrf-token"]
         require(self.token)
         return page
@@ -72,7 +75,11 @@ class Web:
                 data=False,
             )
         )
-        block = next(o for o in result["objects"] if o["type"] == "chat_bookmarks")
+        block = next(
+            (o for o in result["objects"] if o["type"] == "chat_bookmarks"), None
+        )
+        if not block:
+            return
         for link in html(block["data"]["html"]).select("a.contact-item.unread"):
             yield int(link["data-id"]), link.select_one(".media-user-name").get_text(
                 strip=True
