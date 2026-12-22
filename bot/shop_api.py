@@ -20,6 +20,46 @@ def html(raw):
     return BeautifulSoup(raw, "html.parser")
 
 
+def message_body(msg):
+    """Return text and the presence of actual media, never the chat header."""
+    raw = msg.get("html")
+    soup = html(raw if isinstance(raw, str) else "")
+    media = bool(
+        soup.select_one(
+            ".chat-img-link, .chat-msg-image, .chat-file-link, .chat-msg-file, .chat-attachment, video, audio"
+        )
+        or msg.get("image")
+        or msg.get("file")
+    )
+    body = soup.select_one(
+        ".chat-msg-text, .message-text, .chat-message-text, [data-role='message-text']"
+    )
+    if body is None:
+        body = soup.select_one(".chat-msg-body")
+    if body is not None:
+        for junk in body.select(
+            ".media-user-name, .chat-msg-author, .chat-msg-date, .chat-msg-time, .chat-img-link, .chat-file-link, time, script, style, .chat-msg-quote, .quote, .badge"
+        ):
+            junk.decompose()
+        for br in body.find_all("br"):
+            br.replace_with("\n")
+        for img in body.find_all("img"):
+            if img.get("alt") and not media:
+                img.replace_with(img["alt"])
+        text = body.get_text().strip()
+        if text:
+            return text, media
+    for field in ("text", "message_text", "content"):
+        value = msg.get(field)
+        if (
+            isinstance(value, str)
+            and value.strip()
+            and not re.search(r"<[a-zA-Z/][^>]*>", value)
+        ):
+            return value.strip(), media
+    return "", media
+
+
 class UnconfirmedSend(Exception):
     """The write may have succeeded. Never retry automatically."""
 
@@ -101,6 +141,7 @@ class Web:
         return result
 
     def chats(self):
+        self.previews = {}
         result = self.runner(
             dict(
                 type="chat_bookmarks",
@@ -115,9 +156,14 @@ class Web:
         if not block:
             return
         for link in html(block["data"]["html"]).select("a.contact-item.unread"):
-            yield int(link["data-id"]), link.select_one(".media-user-name").get_text(
-                strip=True
-            )
+            node = int(link["data-id"])
+            name = link.select_one(".media-user-name")
+            if not name or node <= 0:
+                continue
+            preview = link.select_one(".contact-item-message")
+            if preview:
+                self.previews[node] = preview.get_text(" ", strip=True)[:250]
+            yield node, name.get_text(strip=True)
 
     def history(self, node):
         chat = self.request(
@@ -141,12 +187,8 @@ class Web:
             try:
                 if int(msg["id"]) <= after or int(msg["author"]) != self.seller:
                     continue
-                body = html(msg["html"]).select_one(".message-text")
-                if body is None:
-                    continue
-                for br in body.find_all("br"):
-                    br.replace_with("\n")
-                if canonical(body.get_text()) == canonical(text):
+                value, _ = message_body(msg)
+                if value and canonical(value) == canonical(text):
                     return True
             except (TypeError, KeyError, ValueError):
                 continue
