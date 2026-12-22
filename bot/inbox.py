@@ -103,5 +103,8 @@ def card(node, peer, name, text, sales):
         if uid is None:
             lines.append("Совпадение по нику")
         rows.append([order_button(order.order_id)])
-    lines.extend(["", "Сообщение покупателя", "│ " + clean(text, 2300)])
+    visible = "\n│ ".join(clean(line, 2300) for line in text.splitlines())
+    if len(visible) > 2300:
+        visible = visible[:2250] + "… (полный текст в чате)"
+    lines.extend(["", "Сообщение покупателя", "│ " + visible])
     return "\n".join(lines), {"inline_keyboard": rows}
