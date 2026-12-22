@@ -43,9 +43,9 @@ def keyboard(*rows):
 def menu(role='owner'):
     rows = []
     if role == 'owner':
-        rows = [[btn('💬 Чаты покупателей', 'ui:chats')],
-                [btn('📦 Заказы', 'm:orders'), btn('📚 Склад', 'm:stock')],
-                [btn('💰 Финансы', 'ui:finance'), btn('⚡ Автоматизация', 'ui:auto')]]
+        rows = [[btn('💬 Чаты', 'ui:chats')],
+                [btn('📦 Заказы', 'm:orders')],
+                [btn('🏪 Магазин', 'ui:store')]]
     elif role == 'admin':
         rows = [[btn('📦 Заказы', 'm:orders'), btn('🗂 Очередь', 'm:queue')]]
     rows.append([btn('⚙️ Настройки', 'm:settings')])
@@ -53,14 +53,12 @@ def menu(role='owner'):
 
 
 def preferences(role):
-    rows = [[btn('🔔 Уведомления', 'm:notifications'), btn('🧭 Настройка', 'm:setup')],
-            [btn('📊 Статус', 'm:status'), btn('🩺 Диагностика', 'm:diagnostics')]]
+    rows = [[btn('🔔 Уведомления', 'm:notifications'), btn('🩺 Диагностика', 'm:diagnostics')]]
     if role in ('owner', 'admin'):
-        rows.insert(0, [btn('🔑 Проверить FunPay', 'm:funpay'), btn('🔔 Тест', 'm:testalert')])
+        rows.insert(0, [btn('🔑 Проверить FunPay', 'm:funpay')])
     if role == 'owner':
         rows.extend([[btn('👥 Доступ', 'm:admins'), btn('🧩 Плагины', 'm:plugins')],
-                     [btn('✉️ Почта и платформы', 'm:platforms')]])
-    rows.append([btn('🎭 Демо', 'm:demo'), btn('🏓 Проверить связь', 'm:ping')])
+                     [btn('✉️ Почта', 'm:platforms')]])
     return keyboard(*rows)
 
 
@@ -96,9 +94,8 @@ def orders_menu(settings, uid, orders=None):
             pass  # Keep the section usable if SQLite is temporarily unavailable.
     if settings and settings.role(uid) in ('owner', 'admin'):
         rows.append([btn('🗂 Очередь', 'm:queue'), btn('🔎 Поиск', 'ui:find')])
-        rows.append([btn('🔔 Уведомления', 'm:notifications')])
-    rows.append([{'text': '⚡ Проверить сейчас', 'callback_data': 'o:check'}])
-    rows.append([{'text': '🔄 Обновить экран', 'callback_data': 'm:orders'}])
+    if settings and settings.monitor_enabled() and settings.role(uid) in ('owner','admin'):
+        rows.append([btn('⚡ Проверить сейчас','o:check')])
     rows.append([{'text': '⬅️ Назад', 'callback_data': 'm:home'}])
     return {'inline_keyboard': rows}
 
@@ -618,6 +615,8 @@ def reply_for(message, admin_id, plugins, started_at,
 
 def keyboard_for_command(text, plugins, settings=None, user_id=None, owner_id=None, orders=None):
     command = text.strip().split(maxsplit=1)[0].split('@')[0].lower() if text and text.strip() else ''
+    if command == '/answer':
+        return {'inline_keyboard': []}
     if command == '/plugins' and role_for(user_id, owner_id, settings) == 'owner':
         return plugin_menu(plugins)
     if command == '/notifications':
@@ -627,16 +626,18 @@ def keyboard_for_command(text, plugins, settings=None, user_id=None, owner_id=No
     if command == '/queue':
         return review_menu(settings, user_id, orders)
     if role_for(user_id, owner_id, settings) == 'owner':
-        if command in ('/stock', '/lowstock'):
+        if command == '/lowstock':
+            return keyboard([btn('Изменить порог','ui:threshold'),btn('Склад','m:stock')])
+        if command == '/stock':
             return keyboard([btn('🗂 Очередь','m:queue'), btn('🔔 Остатки','m:lowstock')],
-                            [btn('Изменить порог','ui:threshold'), btn('По заказу','ui:lookup')])
+                            [btn('По заказу','ui:lookup')])
         if command == '/admins':
             return keyboard([btn('Добавить зрителя','ui:viewer'),btn('Добавить админа','ui:admin')],
                             [btn('Отозвать доступ','ui:remove')])
         if command in ('/platforms','/mailstatus','/mailconnect','/mailalerts'):
             return keyboard([btn('Статус Outlook','m:mailstatus'),btn('Подключение','m:mailconnect')],
                             [btn('Включить','m:mailon'),btn('Выключить','m:mailoff')],
-                            [btn('Тест','m:mailtest'),btn('Отключение','m:maildisconnect')])
+                            [btn('Отключение','m:maildisconnect')])
         if command in ('/shop','/finance'):
             return keyboard([btn('💰 Финансы','ui:finance'),btn('⚡ Автоматизация','ui:auto')])
     if command == '/findorder' and orders and settings and settings.role(user_id) in ('owner', 'admin'):
