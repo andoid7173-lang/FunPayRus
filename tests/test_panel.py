@@ -50,7 +50,7 @@ class PanelTest(unittest.TestCase):
         return dict(
             data=data,
             message={"chat": {"type": kind, "id": uid}},
-            **{"from": {"id": uid}}
+            **{"from": {"id": uid}},
         )
 
     def click(self, data, uid=10):
@@ -71,7 +71,11 @@ class PanelTest(unittest.TestCase):
 
     def test_home(self):
         home = self.click("m:home")
-        self.assertEqual(len(buttons(home)), 6)
+        self.assertEqual(
+            [b["callback_data"] for b in buttons(home)],
+            ["ui:chats", "m:orders", "ui:store", "m:settings"],
+        )
+        self.assertIn("ui:finance", str(self.click("ui:store")))
         self.assertNotIn("/status", home[0])
         for b in buttons(home):
             self.assertTrue(self.click(b["callback_data"])[0])
@@ -142,7 +146,8 @@ class PanelTest(unittest.TestCase):
         urls = [b.get("url") for b in buttons(result)]
         self.assertIn("https://funpay.com/orders/PAID2/", urls)
         self.assertIn("https://funpay.com/chat/?node=42", urls)
-        self.assertIn("https://funpay.com/users/12/", urls)
+        self.assertNotIn("https://funpay.com/users/12/", urls)
+        self.assertIn("ui:reply:42", str(result[1]))
 
     def test_unavailable_and_question(self):
         self.assertIn("неизвестен", card(42, 12, "buyer", "test", None)[0])
@@ -177,3 +182,104 @@ class PanelTest(unittest.TestCase):
         self.assertIn(
             "buyer", self.click("ui:chats")[1]["inline_keyboard"][1][0]["text"]
         )
+
+    def test_compact_chat_flow(self):
+        self.shop.state("peer:42", 777)
+        with self.shop.stock.connect() as db:
+            db.execute("INSERT INTO shop_chats VALUES(42,777,'Buyer',10)")
+        prompt = self.click("ui:reply:42")
+        self.assertIn("Buyer", prompt[0])
+        self.assertEqual([b["text"] for b in buttons(prompt)], ["Отмена"])
+        confirm = self.send("test1")
+        self.assertEqual([b["text"] for b in buttons(confirm)], ["Отправить", "Отмена"])
+        queued = self.click(buttons(confirm)[0]["callback_data"])
+        self.assertEqual(buttons(queued), [])
+        for name in ("m:ping", "m:demo", "m:testalert"):
+            self.assertNotIn(name, str(self.click("m:settings")))
+        self.assertNotIn("Обновить", str(self.click("ui:chats")))
+
+    @unittest.skipUnless(html, "Optional adapter")
+    def test_unconfirmed_reply_has_link(self):
+        from bot.shop_api import UnconfirmedSend
+
+        self.shop.state("peer:42", 777)
+        self.shop.web.history.return_value = (777, [])
+        self.shop.web.send.side_effect = UnconfirmedSend()
+        self.shop.execute((time.time(), "/answer 42 test1"))
+        msg, markup = self.shop.notify.call_args.args
+        self.assertIn("Не удалось подтвердить", msg)
+        self.assertNotIn("/answer", msg)
+        self.assertIn("chat/?node=42", str(markup))
+        self.shop.web.send.assert_called_once()
+
+    @unittest.skipUnless(html, "Optional adapter")
+    def test_mismatch_blocks_reply(self):
+        self.shop.state("peer:42", 777)
+        self.shop.web.history.return_value = (888, [])
+        self.shop.execute((time.time(), "/answer 42 test2"))
+        self.shop.web.send.assert_not_called()
+
+
+@unittest.skipUnless(html, "Optional adapter")
+class DeliveryReceiptTests(unittest.TestCase):
+    def setUp(self):
+        from bot.shop_api import Web, UnconfirmedSend
+
+        self.unknown = UnconfirmedSend
+        self.web = Web.__new__(Web)
+        self.web.seller = 123
+        self.web.runner = Mock(return_value={"response": {}, "objects": []})
+        self.web.history = Mock()
+        sleeper = patch("bot.shop_api.time.sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    def msg(self, mid, author=123, body="test1"):
+        return dict(
+            id=mid, author=author, html=f'<div class="message-text">{body}</div>'
+        )
+
+    def test_missing_ack_then_new_reply(self):
+        self.web.history.side_effect = [
+            (77, [self.msg(6)]),
+            (77, [self.msg(6)]),
+            (77, [self.msg(6), self.msg(8)]),
+        ]
+        self.web.send(42, "test1")
+        self.web.runner.assert_called_once()
+
+    def test_duplicate_or_buyer_text_not_proof(self):
+        self.web.history.side_effect = [(77, [self.msg(6)])] + [
+            (77, [self.msg(6), self.msg(7, 77)])
+        ] * 2
+        with self.assertRaises(self.unknown):
+            self.web.send(42, "test1")
+        self.web.runner.assert_called_once()
+
+    def test_timeout_after_write(self):
+        import requests
+
+        self.web.runner.side_effect = requests.Timeout()
+        self.web.history.side_effect = [(77, []), (77, [self.msg(7)])]
+        self.web.send(42, "test1")
+        self.web.runner.assert_called_once()
+
+    def test_direct_ack_with_line_break(self):
+        self.web.history.return_value = 77, []
+        self.web.runner.return_value = {
+            "objects": [
+                {
+                    "type": "chat_node",
+                    "id": "42",
+                    "data": {"messages": [self.msg(9, body="a<br>b")]},
+                }
+            ]
+        }
+        self.web.send(42, "a\nb")
+        self.web.history.assert_called_once()
+
+    def test_changed_peer(self):
+        self.web.history.side_effect = [(77, []), (99, [self.msg(7)])]
+        with self.assertRaises(self.unknown):
+            self.web.send(42, "test1")
+        self.web.runner.assert_called_once()
