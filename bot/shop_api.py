@@ -34,7 +34,36 @@ class Web:
         )
         if os.getenv("FUNPAY_USER_AGENT"):
             self.session.headers["User-Agent"] = os.environ["FUNPAY_USER_AGENT"]
-        self.page("")
+        page = self.page("")
+        self.username = page.select_one(".user-link-name").get_text(strip=True)[:60]
+        self.games = {}
+        for item in page.select(".promo-game-item"):
+            title = item.select_one(".game-title[data-id]")
+            if not title or not title["data-id"].isdigit():
+                continue
+            for link in item.select("a[href]"):
+                node = self.node_id(link["href"])
+                if node:
+                    self.games[node] = int(title["data-id"])
+
+    @staticmethod
+    def node_id(link):
+        path = urlsplit(link).path
+        match = re.fullmatch(r"/(?:[a-z]{2}/)?lots/([1-9][0-9]{0,11})/?", path)
+        return int(match[1]) if match else None
+
+    def my_sections(self):
+        page = self.page(f"users/{self.seller}/")
+        found = {}
+        for link in page.select(".offer-list-title-container h3 a[href]"):
+            node = self.node_id(link["href"])
+            if node and self.games.get(node):
+                found[node] = {
+                    "node": node,
+                    "game": self.games[node],
+                    "name": " ".join(link.stripped_strings)[:55],
+                }
+        return list(found.values())
 
     def request(self, path, data=None, ajax=True):
         headers = {"X-Requested-With": "XMLHttpRequest"} if ajax else {}
