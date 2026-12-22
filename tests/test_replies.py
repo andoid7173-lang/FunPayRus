@@ -233,7 +233,7 @@ class Rules(unittest.TestCase):
         self.confirm(self.send("Здравствуйте, {user}"))
         self.confirm(self.click("audience:-1"))
         self.assertIn("Здравствуйте, Player", self.click("buyer")[0])
-        self.confirm(self.click("alerts"))
+        self.confirm(self.click("alertset:calls"))
         saved = Shop(self.store, 10, Mock(), {}).cfg
         self.assertEqual(saved["buyer_menu"], -1)
         self.assertTrue(saved["calls_only"])
@@ -252,6 +252,7 @@ class Rules(unittest.TestCase):
 
     @unittest.skipUnless(Web, "adapter")
     def test_existing_chat_test_only(self):
+        self.confirm(self.click("alertset:all"))
         self.shop.chats(1000, self.web)
         self.assertIn("Buyer", str(self.click("testchat")))
         self.confirm(self.click("audience:33"))
@@ -313,3 +314,118 @@ class Rules(unittest.TestCase):
         self.web.send.assert_called_once()
         self.shop.notify.assert_called_once()
         self.assertNotIn("Вызов продавца", self.shop.notify.call_args.args[0])
+
+    def test_command_editor(self):
+        self.confirm(self.click("audience:-1"))
+        self.assertIn("!график", str(self.click("cmds")))
+        self.click("newcmd")
+        self.assertIn("занято", self.send("!заказ")[0])
+        self.assertIn("описание", self.send("!оплата")[0])
+        self.send("Как оплатить")
+        self.confirm(self.send("Привет, {user}! Оплата на FunPay."))
+        self.click("simulate")
+        self.assertIn("Привет, Player!", self.send("!ОПЛАТА")[0])
+        self.click("renamecmd:оплата")
+        self.confirm(self.send("Оплата товара"))
+        self.assertIn("!оплата — Оплата товара", self.click("buyer")[0])
+        self.click("replycmd:оплата")
+        self.confirm(self.send("Новый ответ"))
+        self.assertEqual(
+            Shop(self.store, 10, Mock(), {}).cfg["commands"]["оплата"][1], "Новый ответ"
+        )
+        self.confirm(self.click("hidecmd:оплата"))
+        self.assertNotIn("!оплата", self.click("buyer")[0])
+        self.click("simulate")
+        self.assertIn("не найдена", self.send("!оплата")[0])
+        self.confirm(self.click("delcmd:оплата"))
+        self.assertNotIn("оплата", self.shop.cfg["commands"])
+
+    def test_night_schedule(self):
+        from bot.replies import seller_status, menu_text
+
+        self.click("hours")
+        self.assertIn("разные", self.send("25-25")[0])
+        self.confirm(self.send("23-9"))
+        self.click("copy:night")
+        self.confirm(self.send("Доброй ночи, {user}"))
+        cfg = Shop(self.store, 10, Mock(), {}).cfg
+        self.assertIn("Доброй ночи", menu_text(cfg, "welcome", 20 * 3600))
+        self.assertIn("Ночной режим", seller_status(cfg, 0))
+        self.assertIn("Дневной режим", seller_status(cfg, 6 * 3600))
+        self.assertNotIn("Доброй ночи", menu_text(cfg, "welcome", 6 * 3600))
+        self.confirm(self.click("presence_set:away"))
+        self.assertIn("Отошёл", seller_status(self.shop.cfg, 0))
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_pasted_menu_smart(self):
+        self.shop.cfg.update(
+            buyer_menu=33,
+            menu_welcome="Навигация !товары !цены !заказ !график !продавец",
+        )
+        self.click("replycmd:график")
+        self.confirm(self.send("Работаю с 10 до 18 МСК"))
+        self.shop.chats(1000, self.web)
+        msg = self.web.send.call_args.args[1]
+        for name in (
+            "заказ",
+            "продавец",
+            "график",
+            "цены",
+            "скидка",
+            "товары",
+            "гарантия",
+            "инструкция",
+        ):
+            self.assertEqual(msg.count("!" + name), 1)
+        self.incoming("!график", 1001)
+        answer = self.web.send.call_args.args[1]
+        self.assertIn("с 10 до 18", answer)
+        self.assertNotIn("!помощь", answer)
+        self.shop.notify.assert_not_called()
+        self.web.send.side_effect = TimeoutError()
+        self.incoming("!цены", 1002)
+        self.assertIn("не подтверждена", self.shop.notify.call_args.args[0])
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_smart_unanswered(self):
+        self.shop.cfg.update(buyer_menu=-1)
+        self.messages[0] = dict(id=10, author=20, text="Мне не пришёл товар")
+        self.shop.chats(1000, self.web)
+        self.assertIn("не пришёл", self.shop.notify.call_args.args[0])
+        self.assertNotIn("🤖", self.shop.notify.call_args.args[0])
+        self.incoming("!цены", 1001)
+        self.shop.notify.assert_called_once()
+        self.incoming("Другое сообщение", 1002)
+        self.assertEqual(self.shop.notify.call_count, 2)
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_call_reminder(self):
+        self.confirm(self.click("audience:-1"))
+        self.confirm(self.click("remind:5"))
+        self.messages[0] = dict(id=10, author=20, text="!продавец")
+        self.web.send.return_value = 11
+        self.shop.chats(1000, self.web)
+        self.messages.append(dict(id=11, author=100, text="Вызов принят"))
+        self.web.chats.return_value = []
+        self.shop.chats(1299, self.web)
+        self.shop.notify.assert_called_once()
+        self.shop = Shop(self.store, 10, self.shop.notify, {})
+        self.shop.chats(1300, self.web)
+        self.shop.chats(1310, self.web)
+        self.assertEqual(self.shop.notify.call_count, 2)
+        self.assertIn("⏰", self.shop.notify.call_args.args[0])
+        self.assertIn("ui:reply:33", str(self.shop.notify.call_args))
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_call_answered_on_site(self):
+        self.shop.cfg.update(buyer_menu=-1, reminder=5)
+        self.messages[0] = dict(id=10, author=20, text="!продавец")
+        self.web.send.return_value = 11
+        self.shop.chats(1000, self.web)
+        self.messages.append(dict(id=12, author=100, text="Помогу"))
+        self.web.chats.return_value = []
+        self.shop.chats(1300, self.web)
+        self.shop.notify.assert_called_once()
+
+    def test_no_double_order_prefix(self):
+        self.assertEqual(preview("#{order}"), "#DEMO1234")
