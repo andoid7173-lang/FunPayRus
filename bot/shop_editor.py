@@ -7,6 +7,7 @@ import time
 
 from bot.commands import btn
 from bot.shop import validate, money
+from bot.replies import EXAMPLES, preview, valid_trigger, match_rule
 from bot.stock import StockError, StockStore
 
 MODULES = {
@@ -222,11 +223,24 @@ class Editor:
                         )
                     ]
                 )
+            rows.extend(
+                [
+                    [
+                        button("🎯 Готовые правила", "samples"),
+                        button("🔤 Переменные", "variables"),
+                    ],
+                    [button("🧪 Проверить", "simulate"), button("⏱ Пауза", "delay")],
+                ]
+            )
+            title += f" · пауза {cfg.get('faq_delay',300)} с"
         self.keys = list(items)
         self.list_id = secrets.token_hex(4)
         self.kind = kind
         for i, key in enumerate(self.keys[offset : offset + 8], offset):
-            rows.append([button(key[:50], f"item:{self.list_id}:{i}")])
+            prefix = (
+                "⏸ " if kind == "answers" and key in cfg.get("faq_disabled", []) else ""
+            )
+            rows.append([button(prefix + key[:50], f"item:{self.list_id}:{i}")])
         pages = []
         if offset:
             pages.append(button("‹", f"list:{kind}:{offset-8}"))
@@ -265,7 +279,7 @@ class Editor:
         cfg[flag] = enable
         extra = {
             "raise": "Первая попытка для доступных разделов начнётся автоматически.",
-            "faq": "Бот будет писать покупателям при точном совпадении вопроса.",
+            "faq": "Бот начнёт отвечать на входящие сообщения по активным правилам.",
             "stock": "Лоты с нулевым остатком могут быть отключены сразу.",
             "delivery": "Отправка кода требует отдельного подтверждения оплаты владельцем.",
         }
@@ -421,22 +435,86 @@ class Editor:
             if kind not in ("products", "answers"):
                 raise ValueError()
             return self.listing(cfg, kind, int(offset))
+        if action == "variables":
+            return screen(
+                "🔤 Переменные шаблона\n\n"
+                "{user} — ник, {user_id} — ID\n{seller} — твой ник\n"
+                "{order} — номер с #, {order_id} — без #\n{order_url} — ссылка на заказ\n"
+                "{product} — товар, {price} — сумма\n{status} — статус на сайте\n"
+                "{profile} — профиль покупателя\n{chat_id} и {chat_url} — чат\n"
+                "{hello} — приветствие по времени\n{date} и {time} — дата и время МСК\n{message} — до 250 символов вопроса\n\n"
+                "Также работают (user), [user], (юзер), $username.\n"
+                "Пример: {hello}, {user}! Заказ {order} — {status}.\n"
+                "Если заказ не определён, вместо шаблона с данными заказа бот попросит его номер.",
+                [[button("Добавить правило", "question")]],
+                "faq",
+            )
+        if action == "samples":
+            return screen(
+                "Готовые правила. Выбери пример для предпросмотра. Покупателю ничего не отправится.",
+                [[button(label, f"sample:{i}")] for i, label in enumerate(EXAMPLES)],
+                "faq",
+            )
+        if action == "sample":
+            self.question, answer = list(EXAMPLES.values())[int(arg)]
+            return self.input("answer", answer)
+        if action == "delay":
+            return screen(
+                "Повтор одного правила в одном чате. Между разными правилами минимум 10 секунд.",
+                [
+                    [
+                        button("30 с", "cool:30"),
+                        button("1 мин", "cool:60"),
+                        button("5 мин", "cool:300"),
+                    ],
+                    [button("Свой интервал", "coolinput")],
+                ],
+                "faq",
+            )
+        if action == "cool":
+            return self.input("seconds", arg)
+        if action == "coolinput":
+            return self.ask("seconds", "Пауза в секундах от 10 до 86400.")
+        if action == "simulate":
+            return self.ask(
+                "simulate",
+                "Введи первое сообщение покупателя. Покажу пример с вымышленным заказом и без него. Покупателю ничего не уйдёт.",
+            )
         if action == "question":
             return self.ask(
                 "question",
-                "Введи вопрос покупателя. Бот сравнит фразу целиком без учёта регистра.",
+                "Введи фразы через |. Например: привет | здравствуйте | добрый день\n"
+                "Для поиска внутри сообщения поставь * перед фразой: *в наличии | *есть в продаже\n"
+                "@first — первое обращение. @any — любой другой текст без совпадений.",
             )
         if action == "add":
             self.product = {}
             return self.next_field()
-        if action in ("item", "delete", "edit", "empty"):
+        if action in ("item", "delete", "edit", "empty", "mute", "viewdemo"):
             token, idx = arg.split(":")
             if token != self.list_id:
                 raise ValueError()
             name = self.keys[int(idx)]
             item = cfg[self.kind][name]
             dest = "products" if self.kind == "products" else "faq"
+            if self.kind == "answers" and action == "mute":
+                disabled = set(cfg.get("faq_disabled", []))
+                disabled.symmetric_difference_update([name])
+                cfg["faq_disabled"] = sorted(disabled)
+                return self.suggest(
+                    cfg,
+                    ("Приостановить " if name in disabled else "Возобновить ")
+                    + name
+                    + "?",
+                    "faq",
+                )
+            if self.kind == "answers" and action == "viewdemo":
+                return self.demo(item, name)
             if action == "delete":
+                if self.kind == "answers":
+                    cfg["faq_disabled"] = [
+                        x for x in cfg.get("faq_disabled", []) if x != name
+                    ]
                 del cfg[self.kind][name]
                 if not cfg[self.kind]:
                     for flag in (
@@ -453,13 +531,30 @@ class Editor:
             if action == "edit":
                 if dest == "faq":
                     self.question = name
-                    return self.ask("answer", "Пришли новый ответ.")
+                    return self.ask(
+                        "answer",
+                        "Пришли новый ответ до 1500 символов. Например: Привет, {user}! Твой заказ {order}.",
+                    )
                 self.product = {"sku": name}
                 return self.next_field()
             rows = [
                 [button("Изменить", "edit:" + arg), button("Удалить", "delete:" + arg)]
             ]
             if dest == "faq":
+                rows.insert(
+                    0,
+                    [
+                        button("Предпросмотр", "viewdemo:" + arg),
+                        button(
+                            (
+                                "Возобновить"
+                                if name in cfg.get("faq_disabled", [])
+                                else "Пауза"
+                            ),
+                            "mute:" + arg,
+                        ),
+                    ],
+                )
                 return screen(f"{name}\n\n{item}", rows, dest)
             if action == "empty":
                 item["disable_empty"] = not item.get("disable_empty")
@@ -502,10 +597,43 @@ class Editor:
             "products",
         )
 
+    def demo(self, template, message):
+        try:
+            paid = preview(template, message)
+            missing = preview(template, message, False)
+        except ValueError:
+            return screen(
+                "Ответ после подстановки слишком длинный. Сократи шаблон.", (), "faq"
+            )
+        text = "🧪 Пример для Player · отправки нет\n\n" + paid
+        if paid != missing:
+            text += "\n\nБез найденного заказа\n" + missing
+        return screen(text, [[button("Ещё проверка", "simulate")]], "faq")
+
     def input(self, key, text):
         cfg = self.snapshot()
         try:
-            if not 1 <= len(text) <= 500:
+            if key == "simulate":
+                rule = match_rule(cfg, text, True)
+                if not rule:
+                    return screen(
+                        "Совпадений нет.", [[button("Ещё проверка", "simulate")]], "faq"
+                    )
+                out, kb = self.demo(rule[1], text)
+                return "Правило · " + rule[0][:80] + "\n" + out, kb
+            if key == "seconds":
+                if (
+                    not text.isascii()
+                    or not text.isdigit()
+                    or len(text) > 5
+                    or not 10 <= int(text) <= 86400
+                ):
+                    return self.ask("seconds", "Введи число от 10 до 86400 секунд.")
+                cfg["faq_delay"] = int(text)
+                return self.suggest(
+                    cfg, f"Пауза повтора одного правила · {text} с?", "faq"
+                )
+            if not 1 <= len(text) <= (1500 if key == "answer" else 500):
                 raise ValueError()
             if key == "minutes":
                 m = number(text)
@@ -540,15 +668,39 @@ class Editor:
                     "raise",
                 )
             if key == "question":
+                if not valid_trigger(text.casefold()):
+                    return self.ask(
+                        "question",
+                        "Проверь фразы. Укажи до 20 вариантов через | без пустых частей.",
+                    )
                 self.question = text.casefold()
-                return self.ask("answer", "Каким текстом отвечать покупателю?")
+                return self.ask(
+                    "answer",
+                    "Введи ответ до 1500 символов. Например:\n{hello}, (user)! Заказ {order} — {status}.\n\nДругие поля: {seller}, {product}, {price}, {order_url}, {time}, {date}.",
+                )
             if key == "answer":
-                for existing in list(cfg["answers"]):
-                    if existing.casefold().strip() == self.question.casefold().strip():
-                        del cfg["answers"][existing]
-                cfg["answers"][self.question] = text
+                try:
+                    demo = preview(text)
+                except ValueError:
+                    return self.ask(
+                        "answer",
+                        "После подстановки ответ длиннее 1500 символов. Сократи его.",
+                    )
+                existing = next(
+                    (
+                        k
+                        for k in cfg["answers"]
+                        if k.strip().casefold() == self.question.strip().casefold()
+                    ),
+                    None,
+                )
+                keyname = existing or self.question
+                cfg["answers"][keyname] = text
+                title = "Заменить правило" if existing else "Добавить правило"
                 return self.suggest(
-                    cfg, f"Сохранить автоответ?\n{self.question}\n{text}", "faq"
+                    cfg,
+                    f"{title} «{keyname}»?\n\n{text}\n\n🧪 Пример · без отправки\n{demo}",
+                    "faq",
                 )
             if key.startswith("field:"):
                 field = key.split(":")[1]
