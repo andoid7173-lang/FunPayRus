@@ -124,6 +124,14 @@ class Shop:
                 "SELECT node,name FROM shop_chats ORDER BY seen DESC LIMIT 8"
             ).fetchall()
 
+    def chat_label(self, node):
+        with self.stock.connect() as db:
+            row = db.execute(
+                "SELECT name FROM shop_chats WHERE node=?", (node,)
+            ).fetchone()
+        name = " ".join(row[0].split())[:48] if row else ""
+        return f"{name} · №{node}" if name else f"чат №{node}"
+
     def state(self, key, value=None):
         with self.stock.connect() as db:
             if value is not None:
@@ -383,6 +391,9 @@ class Shop:
             if urgent or time.time() - self.errors.get(label, 0) > 600:
                 self.errors[label] = time.time()
                 try:
+                    if label.startswith("/answer "):
+                        # A failure to notify Telegram is not a failed FunPay write.
+                        return
                     if label == "Чаты":
                         self.notify(
                             "Ошибка опроса чатов. Проверь FunPay и seller в shop.json. Повторю автоматически."
@@ -411,12 +422,38 @@ class Shop:
             return
         if parts[0] == "/answer":
             node = int(parts[1])
-            if not self.cfg.get("chat") or self.web.history(node)[0] != self.state(
-                f"peer:{node}"
-            ):
-                raise ValueError()
-            self.web.send(node, text.split(None, 2)[2])
-            self.notify(f"Ответ отправлен в чат {node}.")
+            from bot.shop_api import UnconfirmedSend
+
+            label = self.chat_label(node)
+            try:
+                if self.web.history(node)[0] != self.state(f"peer:{node}"):
+                    self.notify("Получатель изменился. Ответ не отправлен.")
+                    return
+                if not self.cfg.get("chat"):
+                    self.notify("Чаты выключены. Ответ не отправлен.")
+                    return
+                self.web.send(node, text.split(None, 2)[2])
+            except UnconfirmedSend:
+                self.notify(
+                    f"🟡 {label} · Не удалось подтвердить отправку. Сначала проверь переписку. Повтора не было.",
+                    {
+                        "inline_keyboard": [
+                            [
+                                {
+                                    "text": "Открыть чат",
+                                    "url": f"https://funpay.com/chat/?node={node}",
+                                }
+                            ]
+                        ]
+                    },
+                )
+                return
+            except Exception:
+                self.notify(
+                    f"⚠️ {label} · Не удалось проверить чат. Проверь переписку перед повтором."
+                )
+                return
+            self.notify(f"✅ Ответ отправлен · {label}")
         elif parts[0] == "/verify":
             self.notify(self.delivery(*parts[1:]))
         else:
