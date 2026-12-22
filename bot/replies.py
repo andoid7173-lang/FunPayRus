@@ -1,5 +1,6 @@
 """Small, non-executable templates and buyer-triggered rules."""
 
+from typing import NamedTuple
 from datetime import datetime, timezone, timedelta
 import re
 from urllib.parse import urlsplit
@@ -238,3 +239,53 @@ def preview(template, message="Тест", paid=True):
         sales=sales,
         now=datetime.now(MOSCOW).timestamp(),
     )
+
+
+MENU_DEFAULTS = {
+    "welcome": "👋 {hello}, {user}! Добро пожаловать в {seller}.",
+    "call": "🔔 {user}, вызов принят. Опишите вопрос в этом чате, чтобы продавец мог помочь.",
+}
+MENU_COMMANDS = (
+    "💬 Отправьте одну из команд отдельным сообщением\n"
+    "!помощь — показать меню\n"
+    "!заказ — проверить свой заказ\n"
+    "!продавец — позвать продавца"
+)
+CALL = "menu:call"
+
+
+class MenuRule(NamedTuple):
+    trigger: str
+    template: str
+
+
+def valid_menu_text(text):
+    return (
+        isinstance(text, str)
+        and 1 <= len(text.strip()) <= 800
+        and not any(token_name(m) in ORDER_FIELDS for m in TOKEN.finditer(text))
+    )
+
+
+def menu_active(cfg, node):
+    target = cfg.get("buyer_menu", 0)
+    return target == -1 or (target > 0 and target == node)
+
+
+def menu_text(cfg, key):
+    body = cfg.get("menu_" + key, MENU_DEFAULTS[key])
+    return body + "\n\n" + MENU_COMMANDS if key == "welcome" else body
+
+
+def buyer_rule(cfg, node, text, first):
+    if menu_active(cfg, node):
+        command = text.strip().casefold().rstrip(".!?")
+        if command in ("!продавец", "!оператор", "!seller"):
+            return MenuRule(CALL, menu_text(cfg, "call"))
+        if command in ("!заказ", "!order") or ORDER_REQUEST.fullmatch(text.strip()):
+            return MenuRule("menu:order", EXAMPLES["Статус заказа"][1])
+        if command in ("!помощь", "!меню", "!help", "помощь", "меню"):
+            return MenuRule("menu:help", menu_text(cfg, "welcome"))
+        if first or cfg["buyer_menu"] > 0:
+            return MenuRule("menu:welcome", menu_text(cfg, "welcome"))
+    return match_rule(cfg, text, first)
