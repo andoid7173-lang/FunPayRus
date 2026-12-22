@@ -8,6 +8,13 @@ import time
 from bot.commands import btn
 from bot.shop import validate, money
 from bot.replies import (
+    ALERTS,
+    COMMANDS,
+    RESERVED,
+    STATES_SELLER,
+    alert_mode,
+    commands,
+    seller_status,
     EXAMPLES,
     preview,
     valid_trigger,
@@ -446,6 +453,160 @@ class Editor:
             if kind not in ("products", "answers"):
                 raise ValueError()
             return self.listing(cfg, kind, int(offset))
+        if action == "cmds":
+            rows = [
+                [
+                    button("➕ Создать команду", "newcmd"),
+                    button("📦 !заказ", "ordercopy"),
+                ]
+            ]
+            buttons = [
+                button(
+                    ("⏸ " if name in cfg.get("hidden", []) else "") + "!" + name,
+                    "cmd:" + name,
+                )
+                for name in commands(cfg)
+            ]
+            rows.extend(buttons[i : i + 2] for i in range(0, len(buttons), 2))
+            return screen(
+                "Команды покупателя. Нажми команду для настройки. Приветствие и вызов меняются в меню покупателя.",
+                rows,
+                "buyer",
+            )
+        if action == "newcmd":
+            if len(commands(cfg)) >= 14:
+                return screen(
+                    "Лимит 14 команд. Удали одну из своих команд.", back="cmds"
+                )
+            return self.ask("newcmd", "Введи название команды. Например !доставка")
+        if action == "ordercopy":
+            return self.ask(
+                "ordercopy",
+                "Ответ на !заказ. Проверка покупателя сохраняется для данных заказа.\n\n"
+                + cfg.get("order_reply", EXAMPLES["Статус заказа"][1]),
+            )
+        if action in (
+            "cmd",
+            "renamecmd",
+            "replycmd",
+            "hidecmd",
+            "delcmd",
+        ) and arg in commands(cfg):
+            title, answer = commands(cfg)[arg]
+            hidden = set(cfg.get("hidden", []))
+            if action == "cmd":
+                rows = [
+                    [
+                        button("Текст ответа", "replycmd:" + arg),
+                        button("Описание", "renamecmd:" + arg),
+                    ],
+                    [
+                        button(
+                            "Включить" if arg in hidden else "Отключить",
+                            "hidecmd:" + arg,
+                        )
+                    ],
+                ]
+                if arg in cfg.get("commands", {}):
+                    rows.append(
+                        [
+                            button(
+                                "Сбросить" if arg in COMMANDS else "Удалить",
+                                "delcmd:" + arg,
+                            )
+                        ]
+                    )
+                hint = (
+                    "\nСтатус продавца добавляется автоматически."
+                    if arg == "график"
+                    else ""
+                )
+                return screen(f"!{arg} — {title}\n\n{answer}" + hint, rows, "cmds")
+            if action == "hidecmd":
+                hidden.symmetric_difference_update([arg])
+                cfg["hidden"] = sorted(hidden)
+                return self.suggest(
+                    cfg,
+                    ("Отключить" if arg in hidden else "Включить") + f" !{arg}?",
+                    "cmds",
+                )
+            if action == "delcmd":
+                del cfg["commands"][arg]
+                cfg["hidden"] = sorted(hidden - {arg})
+                return self.suggest(
+                    cfg,
+                    ("Сбросить" if arg in COMMANDS else "Удалить") + f" !{arg}?",
+                    "cmds",
+                )
+            return self.ask(
+                action + ":" + arg,
+                (
+                    "Описание для меню до 32 символов."
+                    if action == "renamecmd"
+                    else "Новый ответ до 1200 символов. Можно использовать {user}, {seller}, {time}."
+                ),
+            )
+        if action == "presence":
+            rows = [
+                [button(STATES_SELLER[x], "presence_set:" + x) for x in pair]
+                for pair in (("online", "away"), ("sleep", "unset"))
+            ]
+            rows.append(
+                [
+                    button("🌙 Настроить по часам", "hours"),
+                    button("Ночной текст", "copy:night"),
+                ]
+            )
+            return screen(
+                "Статус в ответах бота · "
+                + seller_status(cfg)
+                + "\nРучной выбор отменяет расписание. Статус профиля FunPay не меняется.",
+                rows,
+                "buyer",
+            )
+        if action == "presence_set" and arg in STATES_SELLER:
+            cfg["seller_status"] = arg
+            return self.suggest(
+                cfg, "Показывать в ответах бота? " + seller_status(cfg), "buyer"
+            )
+        if action == "hours":
+            return self.ask(
+                "hours",
+                "Введи начало и конец ночного режима по Москве в целых часах. Например 23-9. Днём бот покажет дневной режим.",
+            )
+        if action == "alerts":
+            return screen(
+                "Выбери уведомления. «Только важное» скрывает успешные автоответы. Вызовы, диалоги с продавцом и ошибки останутся.",
+                [
+                    [button(label, "alertset:" + value)]
+                    for value, label in ALERTS.items()
+                ],
+                "buyer",
+            )
+        if action == "alertset" and arg in ALERTS:
+            cfg["chat_alerts"] = arg
+            cfg["calls_only"] = arg == "calls"
+            return self.suggest(cfg, "Уведомления · " + ALERTS[arg] + "?", "buyer")
+        if action == "reminders":
+            return screen(
+                "Одно напоминание после !продавец, если ответа продавца ещё нет. Смена интервала отменяет ожидающие напоминания.",
+                [
+                    [button(str(i) + " мин", "remind:" + str(i)) for i in (5, 10, 15)],
+                    [button("Отключить", "remind:0")],
+                ],
+                "buyer",
+            )
+        if action == "remind":
+            cfg["reminder"] = int(arg)
+            return self.suggest(
+                cfg,
+                (
+                    "Напоминать через " + arg + " мин?"
+                    if int(arg)
+                    else "Отключить напоминания?"
+                ),
+                "buyer",
+            )
         if action == "buyer":
             target = cfg.get("buyer_menu", 0)
             mode = (
@@ -457,8 +618,7 @@ class Editor:
             )
             if target and not (cfg.get("chat") and cfg.get("faq")):
                 mode += " · на паузе, включи чаты и автоответчик"
-            quiet = target == -1 and cfg.get("calls_only")
-            status = "Вызовы и диалоги" if quiet else "Все сообщения"
+            status = ALERTS[alert_mode(cfg)]
             rows = [
                 [
                     button("🧪 Тест в чате", "testchat"),
@@ -469,12 +629,21 @@ class Editor:
                     button("✏️ Вызов", "copy:call"),
                 ],
             ]
-            if target == -1:
-                rows.append([button("Уведомления · " + status, "alerts")])
+            rows.extend(
+                [
+                    [button("🧩 Команды", "cmds"), button("🌙 Статус", "presence")],
+                    [
+                        button("🔔 Уведомления", "alerts"),
+                        button("⏰ Напоминания", "reminders"),
+                    ],
+                ]
+            )
+            delay = cfg.get("reminder", 0)
+            reminder = str(delay) + " мин" if delay else "выкл."
             if target:
                 rows.append([button("Отключить меню", "audience:0")])
             return screen(
-                f"💬 Меню покупателя · {mode}\nУведомления · {status}\n"
+                f"💬 Меню покупателя · {mode}\nУведомления · {status}\nНапоминание · {reminder}\n"
                 "В тестовом чате меню приходит на любой обычный текст. Во всех чатах — при первом обращении или по !помощь. После вызова бот молчит 15 минут.\n\n"
                 + preview(menu_text(cfg, "welcome"))
                 + "\n\nОтвет на !продавец\n"
@@ -497,7 +666,9 @@ class Editor:
             if target not in (-1, 0) and target not in dict(self.shop.recent_chats()):
                 return screen("Выбери чат заново.", back="buyer")
             cfg["buyer_menu"] = target
-            cfg["calls_only"] = False
+            if not target:
+                cfg["calls_only"] = False
+                cfg.pop("chat_alerts", None)
             if target:
                 if not self.shop.can_connect:
                     return screen("Проверь подключение FunPay.", back="buyer")
@@ -506,7 +677,7 @@ class Editor:
                     if target == -1
                     else "на любой обычный текст в чате " + self.shop.chat_label(target)
                 )
-                label = f"Включить чаты, автоответчик и меню {mode}? Покупатели получат реальные ответы. Включатся все активные правила и уведомления."
+                label = f"Включить чаты, автоответчик и меню {mode}? Покупатели получат реальные ответы. Активные правила включатся. Уведомления · {ALERTS[alert_mode(cfg)]}."
                 cfg.update(chat=True, faq=True)
             else:
                 label = (
@@ -515,23 +686,11 @@ class Editor:
                 if not cfg["answers"]:
                     cfg["faq"] = False
             return self.suggest(cfg, label, "buyer")
-        if action == "alerts" and cfg.get("buyer_menu") == -1:
-            cfg["calls_only"] = not cfg.get("calls_only", False)
-            label = (
-                "Скрыть обычные сообщения? Останутся вызовы !продавец, переписка 15 минут после вызова и ошибки отправки."
-                if cfg["calls_only"]
-                else "Присылать все сообщения?"
-            )
-            return self.suggest(cfg, label, "buyer")
-        if action == "copy" and arg in ("welcome", "call"):
+        if action == "copy" and arg in ("welcome", "call", "night"):
             return self.ask(
                 "copy:" + arg,
                 "Введи текст до 800 символов. Можно использовать {hello}, {user}, {seller}. Поля заказа доступны отдельно по !заказ."
-                + (
-                    " Список команд добавится автоматически."
-                    if arg == "welcome"
-                    else ""
-                ),
+                + (" Список команд добавится автоматически." if arg != "call" else ""),
             )
         if action == "variables":
             return screen(
@@ -539,7 +698,7 @@ class Editor:
                 "{user} — ник, {user_id} — ID\n{seller} — твой ник\n"
                 "{order} — номер с #, {order_id} — без #\n{order_url} — ссылка на заказ\n"
                 "{product} — товар, {price} — сумма\n{status} — статус на сайте\n"
-                "{profile} — профиль покупателя\n{chat_id} и {chat_url} — чат\n"
+                "{seller_url} — профиль продавца\n{profile} — профиль покупателя\n{chat_id} и {chat_url} — чат\n"
                 "{hello} — приветствие по времени\n{date} и {time} — дата и время МСК\n{message} — до 250 символов вопроса\n\n"
                 "Также работают (user), [user], (юзер), $username.\n"
                 "Пример: {hello}, {user}! Заказ {order} — {status}.\n"
@@ -711,7 +870,81 @@ class Editor:
     def input(self, key, text):
         cfg = self.snapshot()
         try:
-            if key in ("copy:welcome", "copy:call"):
+            if key == "hours":
+                m = re.fullmatch(r"(\d{1,2})\s*[-– ]\s*(\d{1,2})", text.strip())
+                if not m or max(map(int, m.groups())) > 23 or int(m[1]) == int(m[2]):
+                    return self.ask(key, "Введи разные часы от 0 до 23, например 23-9.")
+                cfg.update(seller_status="auto", night_hours=list(map(int, m.groups())))
+                return self.suggest(
+                    cfg, "Включить расписание? " + seller_status(cfg), "buyer"
+                )
+            if key == "newcmd":
+                name = text.strip().casefold().removeprefix("!")
+                if (
+                    not re.fullmatch(r"[а-яёa-z0-9_]{1,16}", name)
+                    or name in commands(cfg)
+                    or name in RESERVED
+                ):
+                    return self.ask(
+                        key,
+                        "Имя занято или неверно. До 16 букв, цифр или знаков _. Например !доставка",
+                    )
+                return self.ask(
+                    "title:" + name,
+                    "Краткое описание команды для меню, до 32 символов.",
+                )
+            if key == "ordercopy" or key.startswith(
+                ("title:", "create:", "renamecmd:", "replycmd:")
+            ):
+                action, _, name = key.partition(":")
+                if action in ("title", "renamecmd"):
+                    if (
+                        not 1 <= len(text) <= 32
+                        or "\n" in text
+                        or "!" in text
+                        or any(c in text for c in "{}$[]()")
+                    ):
+                        return self.ask(
+                            key,
+                            "Введи простое описание без команд и переменных до 32 символов.",
+                        )
+                    if action == "title":
+                        return self.ask(
+                            "create:" + name + ":" + text,
+                            "Ответ покупателю до 1200 символов. Можно использовать {user}, {seller}, {time}.",
+                        )
+                elif not 1 <= len(text) <= 1200:
+                    return self.ask(key, "Введи ответ до 1200 символов.")
+                if key == "ordercopy":
+                    cfg["order_reply"] = text
+                    return self.suggest(
+                        cfg, "Сохранить ответ на !заказ?\n" + preview(text), "cmds"
+                    )
+                if action == "create":
+                    name, title = name.split(":", 1)
+                    if name in commands(cfg):
+                        return screen("Команда уже существует.", back="cmds")
+                    answer = text
+                else:
+                    title, answer = commands(cfg)[name]
+                    if action == "renamecmd":
+                        title = text
+                    else:
+                        answer = text
+                cfg.setdefault("commands", {})[name] = [title, answer]
+                preview(menu_text(cfg, "welcome"))
+                return self.suggest(
+                    cfg, f"Сохранить !{name} — {title}?\n\n" + preview(answer), "cmds"
+                )
+            if key in ("copy:welcome", "copy:call", "copy:night"):
+                if (
+                    key != "copy:call"
+                    and len(set(re.findall(r"![а-яёa-z0-9_]+", text.casefold()))) >= 2
+                ):
+                    return self.ask(
+                        key,
+                        "Пришли только приветствие. Список бот собирает из раздела «Команды».",
+                    )
                 if not valid_menu_text(text):
                     return self.ask(
                         key, "Нужен текст до 800 символов без переменных заказа."
@@ -720,7 +953,17 @@ class Editor:
                 cfg["menu_" + field] = text
                 return self.suggest(
                     cfg,
-                    "Сохранить текст?\n\n" + preview(menu_text(cfg, field)),
+                    "Сохранить текст?\n\n"
+                    + preview(
+                        menu_text(
+                            (
+                                dict(cfg, seller_status="unset")
+                                if field == "welcome"
+                                else cfg
+                            ),
+                            field,
+                        )
+                    ),
                     "buyer",
                 )
             if key == "simulate":
