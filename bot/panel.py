@@ -68,16 +68,17 @@ class Panel:
 
     def prompt(self, uid, action, label, prefix):
         self.pending[uid] = (time.monotonic() + 180, action, prefix, None)
-        return label + "\n\nПришли одним сообщением в течение 3 минут.", keyboard(
-            [btn("Отмена", "m:home")]
-        )
+        return label + "\n\nПришли одним сообщением в течение 3 минут.", {
+            "inline_keyboard": [[btn("Отмена", "m:home")]]
+        }
 
     def confirm(self, uid, label, command):
         token = secrets.token_hex(8)
         self.pending[uid] = (time.monotonic() + 120, "confirm", command, token)
-        return label, keyboard(
-            [btn("✅ Подтвердить", "ui:ok:" + token), btn("Отмена", "m:home")]
-        )
+        yes = "Отправить" if command.startswith("/answer ") else "Подтвердить"
+        return label, {
+            "inline_keyboard": [[btn(yes, "ui:ok:" + token), btn("Отмена", "m:home")]]
+        }
 
     def order(self, oid):
         item = self.orders.get_order(oid)
@@ -89,16 +90,22 @@ class Panel:
         def b(label, key):
             return btn(label, "ui:" + key + ":" + oid)
 
+        rows = [[order_button(oid)]]
+        reservation = self.shop.stock.reservation(oid) if self.shop else None
+        if reservation and reservation[1] == "reserved":
+            if item.status == "paid":
+                rows.append([b("Выдан вручную", "issue")])
+            rows.append([b("Списать резерв", "void")])
+        elif not reservation and item.status == "paid":
+            rows.append([b("Проверил оплату", "verify"), b("Резерв", "reserve")])
+            if self.shop and self.shop.cfg.get("delivery"):
+                rows.append([b("Отправить код", "deliver")])
+            rows.append([b("Закрыть заявку", "done")])
+        rows.append([b("Журнал", "audit"), b("Заметка", "note")])
+        rows.append([btn("К очереди", "m:queue")])
         return describe_order(
             item
-        ) + "\n\nСверь оплату на сайте перед выдачей.", keyboard(
-            [order_button(oid)],
-            [b("Проверил оплату", "verify"), b("Журнал", "audit")],
-            [b("Резерв", "reserve"), b("Отправить код", "deliver")],
-            [b("Выдан вручную", "issue"), b("Списать", "void")],
-            [b("Заметка", "note"), b("Удалить заметку", "erase")],
-            [b("Закрыть заявку", "done"), btn("Назад", "m:queue")],
-        )
+        ) + "\n\nСверь оплату на сайте перед выдачей.", keyboard(*rows)
 
     def message(self, msg):
         if not allowed(msg, self.owner, self.settings):
@@ -132,7 +139,9 @@ class Panel:
                 return "Ответ слишком длинный. Максимум 1400 символов.", keyboard()
             node = prefix.split()[1]
             return self.confirm(
-                uid, f"Отправить в чат №{node}?\n\n{text}", prefix + " " + text
+                uid,
+                f"Отправить · {self.shop.chat_label(node)}?\n\n{text}",
+                prefix + " " + text,
             )
         if key in ("reserve", "deliver"):
             if not self.shop or not self.shop.stock.valid_sku(text):
@@ -182,20 +191,18 @@ class Panel:
                     "🔕 Выключить" if on else "🔔 Включить уведомления",
                     "ui:off" if on else "ui:on",
                 ),
-                btn("Обновить", "ui:chats"),
             ]
         ]
         for node, name in shop.recent_chats():
             row = [
                 {
-                    "text": f"💬 {name[:32]} · {node}",
+                    "text": f"💬 {name[:32]}",
                     "url": f"https://funpay.com/chat/?node={node}",
                 }
             ]
             if on:
                 row.append(btn("Ответить", f"ui:reply:{node}"))
             rows.append(row)
-        rows.append([{"text": "Все чаты FunPay", "url": "https://funpay.com/chat/"}])
         return (status + "\n" if status else "") + title, keyboard(*rows)
 
     def callback(self, query):
@@ -255,9 +262,14 @@ class Panel:
                 return self.execute(uid, "/audit " + arg)
             if action == "note":
                 note, _ = self.execute(uid, "/note " + arg)
-                return self.prompt(
+                label, markup = self.prompt(
                     uid, action, note + "\nНовая заметка без секретов", "/note " + arg
                 )
+                if note.startswith("Заметка:"):
+                    markup["inline_keyboard"][0].insert(
+                        0, btn("Удалить заметку", "ui:erase:" + arg)
+                    )
+                return label, markup
             if not self.shop:
                 return "Магазин недоступен.", keyboard()
             if action == "deliver" and not self.shop.cfg.get("delivery"):
@@ -279,6 +291,11 @@ class Panel:
             )
         if not self.shop:
             return "Магазин недоступен. Проверь настройки на VPS.", keyboard()
+        if action == "store":
+            return "🏪 Магазин", keyboard(
+                [btn("📚 Склад", "m:stock"), btn("💰 Финансы", "ui:finance")],
+                [btn("⚡ Автоматизация", "ui:auto")],
+            )
         if action == "finance":
             return self.execute(uid, "/finance")[0], keyboard(
                 [btn("➕ Продажа", "ui:sale"), btn("➖ Расход", "ui:expense")],
@@ -327,11 +344,9 @@ class Panel:
                             else " · неактивно"
                         )
                     )
-            return "\n".join(lines), keyboard(
-                *rows,
-                [btn("💬 Чаты", "ui:chats"), btn("💰 Сравнить цены", "ui:prices")],
-                [btn("📈 Сводка", "m:stats"), btn("🔔 Уведомления", "m:notifications")],
-            )
+            if self.shop.cfg.get("prices"):
+                rows.append([btn("💰 Сравнить цены", "ui:prices")])
+            return "\n".join(lines), keyboard(*rows)
         if action == "prices":
             return self.execute(uid, "/prices")
         if action == "chats":
@@ -358,6 +373,6 @@ class Panel:
             if not self.shop.cfg.get("chat"):
                 return self.chats("Сначала включи чаты.")
             return self.prompt(
-                uid, "reply", f"Напиши ответ для чата №{arg}.", "/answer " + arg
+                uid, "reply", f"Ответ · {self.shop.chat_label(arg)}", "/answer " + arg
             )
         return "Обнови меню.", menu(role)
