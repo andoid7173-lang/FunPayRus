@@ -270,6 +270,12 @@ def main():
                     api.send(chat_id, answer, buttons)
                 callback = update.get('callback_query') or {}
                 if callback:
+                    # Clear the spinner before potentially slow FunPay reads.
+                    if isinstance(callback.get('id'), str):
+                        try:
+                            api.acknowledge(callback['id'])
+                        except TelegramError:
+                            pass
                     response = panel.callback(callback) or callback_for(callback, config.admin_id, plugins, started_at,
                                             settings=settings, orders=orders, poll_now=poll_now)
                     if response:
@@ -282,8 +288,6 @@ def main():
                                 api.edit(chat_id, callback['message']['message_id'], text, buttons)
                         except (KeyError, TelegramError):
                             api.send(chat_id, text, buttons)
-                    if isinstance(callback.get('id'), str):
-                        api.acknowledge(callback['id'])
         except TelegramError as exc:
             LOG.warning('Telegram API: %s; повтор через 5 секунд', exc)
             time.sleep(5)
