@@ -429,3 +429,27 @@ class Rules(unittest.TestCase):
 
     def test_no_double_order_prefix(self):
         self.assertEqual(preview("#{order}"), "#DEMO1234")
+
+    def test_business_hours(self):
+        from bot.replies import seller_status, menu_text, buyer_rule, is_night
+
+        self.confirm(self.click("audience:-1"))
+        self.assertIn("Часы работы", str(self.click("presence")))
+        self.click("work")
+        for value in ("24:01-08:00", "10:00-10:00", "10:70-12:30"):
+            self.assertIn("разное", self.send(value)[0])
+        self.confirm(self.send("10:30–22:00"))
+        cfg = Shop(self.store, 10, Mock(), {}).cfg
+        self.assertTrue(is_night(cfg, 7 * 3600 + 29 * 60))
+        self.assertFalse(is_night(cfg, 7 * 3600 + 30 * 60))
+        self.assertTrue(is_night(cfg, 19 * 3600))
+        for command in ("!статус", "!график", "!помощь", "!продавец"):
+            self.assertIn("10:30–22:00 МСК", buyer_rule(cfg, 33, command, False, 0)[1])
+        self.click("work")
+        self.confirm(self.send("18:00-02:00"))
+        self.assertFalse(is_night(self.shop.cfg, 21 * 3600))
+        self.assertTrue(is_night(self.shop.cfg, 23 * 3600))
+        self.confirm(self.click("presence_set:away"))
+        self.assertIn("18:00–02:00", seller_status(self.shop.cfg))
+        self.confirm(self.click("clearwork"))
+        self.assertNotIn("18:00", menu_text(self.shop.cfg, "welcome"))

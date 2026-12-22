@@ -6,6 +6,7 @@ import queue
 import re
 import threading
 import time
+from typing import NamedTuple
 from pathlib import Path
 
 from bot.stock import StockStore
@@ -101,6 +102,13 @@ def validate(cfg):
         raise ValueError()
 
 
+class BuyerMessage(NamedTuple):
+    seller: int
+    oid: str
+    buyer: str
+    text: str
+
+
 class Shop:
     def __init__(self, orders, owner, notify, cfg):
         self.cfg, self.orders, self.owner, self.notify = cfg, orders, owner, notify
@@ -183,6 +191,7 @@ class Shop:
                 "commands",
                 "hidden",
                 "night_hours",
+                "work_hours",
                 "seller_status",
                 "chat_alerts",
                 "reminder",
@@ -716,7 +725,7 @@ class Shop:
             if urgent or time.time() - self.errors.get(label, 0) > 600:
                 self.errors[label] = time.time()
                 try:
-                    if label.startswith("/answer "):
+                    if label.startswith(("/answer ", "/contact ")):
                         # A failure to notify Telegram is not a failed FunPay write.
                         return
                     if label == "Чаты":
@@ -735,11 +744,76 @@ class Shop:
                 except Exception:
                     pass
 
+    def queue_contact(self, draft):
+        if (
+            not self.can_connect
+            or not draft.seller
+            or draft.seller != self.cfg.get("seller")
+        ):
+            return "Проверь подключение и аккаунт магазина. Сообщение не отправлено."
+        try:
+            self.jobs.put_nowait((time.time(), "/contact " + draft.oid, draft))
+        except queue.Full:
+            return "Очередь заполнена. Сообщение не отправлено."
+        return "Проверяю заказ и получателя. Дождись результата."
+
+    def contact(self, draft):
+        from bot.shop_api import UnconfirmedSend
+        from bot.orders import order_button
+
+        item = self.orders.get_order(draft.oid)
+        label = f"{draft.buyer} · #{draft.oid}"
+        buttons = {"inline_keyboard": [[order_button(draft.oid)]]}
+        if (
+            not item
+            or item.status != "paid"
+            or not item.buyer
+            or item.buyer != draft.buyer
+            or self.cfg.get("seller") != draft.seller
+            or self.web.seller != draft.seller
+        ):
+            self.notify(
+                f"Заказ или аккаунт изменился · {label}. Сообщение не отправлено.",
+                buttons,
+            )
+            return
+        try:
+            node, peer, _ = self.web.paid_chat(item)
+            if self.state(f"peer:{node}") not in (0, peer):
+                raise ValueError("Peer changed")
+            self.web.send(node, draft.text, expected_peer=peer)
+        except UnconfirmedSend:
+            self.notify(
+                f"🟡 {label} · Отправка не подтверждена. Проверь чат перед повтором.",
+                buttons,
+            )
+            return
+        except Exception:
+            self.notify(
+                f"⚠️ {label} · Не удалось проверить заказ или чат. Проверь переписку перед повтором.",
+                buttons,
+            )
+            return
+        with self.stock.connect() as db:
+            db.execute("DELETE FROM shop_reminders WHERE node=?", (node,))
+            db.execute(
+                "INSERT OR REPLACE INTO shop_chats VALUES(?,?,?,?)",
+                (node, peer, item.buyer, int(time.time())),
+            )
+        self.state(f"peer:{node}", peer)
+        if self.cfg.get("chat"):
+            buttons["inline_keyboard"].insert(
+                0, [{"text": "✍️ Ответить", "callback_data": f"ui:reply:{node}"}]
+            )
+        self.notify(f"✅ Сообщение отправлено · {label}", buttons)
+
     def execute(self, job):
-        created, text = job
+        created, text = job[:2]
         if time.time() - created > 120:
             self.notify("Команда просрочена.")
             return
+        if len(job) == 3 and isinstance(job[2], BuyerMessage):
+            return self.contact(job[2])
         parts = text.split()
         flag = {"/verify": "delivery", "/prices": "prices", "/answer": "chat"}[parts[0]]
         if not self.cfg.get(flag):

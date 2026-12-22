@@ -321,6 +321,15 @@ def validate_options(cfg):
         or cfg.get("chat_alerts", "smart") not in ALERTS
     ):
         raise ValueError()
+    if "work_hours" in cfg:
+        bounds = cfg["work_hours"]
+        if (
+            not isinstance(bounds, list)
+            or len(bounds) != 2
+            or bounds[0] == bounds[1]
+            or any(type(v) is not int or not 0 <= v < 1440 for v in bounds)
+        ):
+            raise ValueError()
     reminder = cfg.get("reminder", 0)
     if type(reminder) is not int or reminder not in (0, 5, 10, 15):
         raise ValueError()
@@ -365,15 +374,26 @@ def is_night(cfg, now=None):
     state = cfg.get("seller_status", "unset")
     if state != "auto":
         return state == "sleep"
+    dt = datetime.now(MOSCOW) if now is None else datetime.fromtimestamp(now, MOSCOW)
+    if "work_hours" in cfg:
+        opening, closing = cfg["work_hours"]
+        return (dt.hour * 60 + dt.minute - opening) % 1440 >= (closing - opening) % 1440
     start, end = cfg.get("night_hours", [23, 9])
-    hour = (
-        datetime.now(MOSCOW) if now is None else datetime.fromtimestamp(now, MOSCOW)
-    ).hour
+    hour = dt.hour
     return start <= hour < end if start < end else hour >= start or hour < end
 
 
 def seller_status(cfg, now=None):
     state = cfg.get("seller_status", "unset")
+    if "work_hours" in cfg:
+        hours = "–".join(f"{m//60:02}:{m%60:02}" for m in cfg["work_hours"])
+        schedule = f"🕐 Ежедневно {hours} МСК"
+        label = (
+            STATES_SELLER[state]
+            if state != "auto"
+            else ("🌙 Вне рабочих часов" if is_night(cfg, now) else "🟢 Рабочее время")
+        )
+        return schedule if state == "unset" else schedule + " · " + label
     if state != "auto":
         return STATES_SELLER[state]
     start, end = cfg.get("night_hours", [23, 9])
@@ -422,7 +442,7 @@ def menu_text(cfg, key, now=None):
         if len(body) + len(listing) + len(status) > 1440:
             body = MENU_DEFAULTS[key]
         body += "\n\n" + listing
-    if cfg.get("seller_status", "unset") != "unset":
+    if cfg.get("work_hours") or cfg.get("seller_status", "unset") != "unset":
         body += "\n\n" + status
     return body
 
@@ -444,7 +464,10 @@ def buyer_rule(cfg, node, text, first, now=None):
             name = command[1:]
             if name in commands(cfg) and name not in cfg.get("hidden", []):
                 template = commands(cfg)[name][1]
-                if name == "график" and cfg.get("seller_status", "unset") != "unset":
+                if name == "график" and (
+                    cfg.get("work_hours")
+                    or cfg.get("seller_status", "unset") != "unset"
+                ):
                     template = seller_status(cfg, now) + "\n" + template
                 return MenuRule("cmd:" + name, template)
             legacy = match_rule(cfg, text, False)

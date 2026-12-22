@@ -2,6 +2,7 @@
 
 import secrets
 from bot.shop_editor import Editor
+from bot.shop import BuyerMessage
 import time
 from bot.commands import allowed, btn, keyboard, menu, reply_for, keyboard_for_command
 from bot.orders import order_button, describe_order
@@ -77,7 +78,11 @@ class Panel:
     def confirm(self, uid, label, command):
         token = secrets.token_hex(8)
         self.pending[uid] = (time.monotonic() + 120, "confirm", command, token)
-        yes = "Отправить" if command.startswith("/answer ") else "Подтвердить"
+        yes = (
+            "Отправить"
+            if isinstance(command, BuyerMessage) or command.startswith("/answer ")
+            else "Подтвердить"
+        )
         return label, {
             "inline_keyboard": [[btn(yes, "ui:ok:" + token), btn("Отмена", "m:home")]]
         }
@@ -93,6 +98,8 @@ class Panel:
             return btn(label, "ui:" + key + ":" + oid)
 
         rows = [[order_button(oid)]]
+        if item.status == "paid":
+            rows.append([b("✍️ Написать покупателю", "contact")])
         reservation = self.shop.stock.reservation(oid) if self.shop else None
         if reservation and reservation[1] == "reserved":
             if item.status == "paid":
@@ -138,6 +145,16 @@ class Panel:
             return self.order(text.lstrip("#"))
         if key == "find":
             return self.execute(uid, prefix + " " + text)
+        if key == "contact":
+            if len(text) > 1400:
+                return self.prompt(
+                    uid, key, "До 1400 символов. Сократи сообщение.", prefix
+                )
+            return self.confirm(
+                uid,
+                f"Отправить · {prefix.buyer} · #{prefix.oid}?\n\n{text}",
+                prefix._replace(text=text),
+            )
         if key == "reply":
             if len(text) > 1400:
                 return "Ответ слишком длинный. Максимум 1400 символов.", keyboard()
@@ -244,6 +261,8 @@ class Panel:
                 return "Подтверждение устарело.", menu(role)
             self.pending.pop(uid)
             cmd = state[2]
+            if isinstance(cmd, BuyerMessage):
+                return self.shop.queue_contact(cmd), keyboard()
             if cmd.startswith("settings ") and uid == self.owner:
                 return self.editor.commit(cmd.split()[1])
             if cmd == "chat-enable":
@@ -260,6 +279,28 @@ class Panel:
             return self.editor.open(arg)
         if action in PROMPTS:
             return self.prompt(uid, action, *PROMPTS[action])
+        if action == "contact":
+            item = self.orders.get_order(arg)
+            if not item or item.status != "paid" or not item.buyer:
+                return (
+                    "Не найден оплаченный заказ с указанным покупателем. Обнови продажи.",
+                    keyboard(),
+                )
+            if (
+                not self.shop
+                or not self.shop.can_connect
+                or not self.shop.cfg.get("seller")
+            ):
+                return "Проверь Golden Key и подтверди аккаунт магазина.", keyboard(
+                    [btn("Определить аккаунт", "ui:cfg:account")]
+                )
+            draft = BuyerMessage(self.shop.cfg["seller"], arg, item.buyer, "")
+            return self.prompt(
+                uid,
+                "contact",
+                f"✍️ {item.buyer} · заказ #{arg}\nНапиши сообщение покупателю. Перед отправкой будет подтверждение.",
+                draft,
+            )
         if action == "order":
             return self.order(arg)
         if action in ACTIONS or action in ("note", "audit", "reserve", "deliver"):

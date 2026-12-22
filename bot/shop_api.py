@@ -194,10 +194,11 @@ class Web:
                 continue
         return False
 
-    def send(self, node, text):
+    def send(self, node, text, expected_peer=None):
         # Establish the boundary BEFORE the only write. A prior identical reply
         # must never count as confirmation of the current attempt.
         peer, before = self.history(node)
+        require(expected_peer is None or peer == expected_peer)
         after = max((int(m["id"]) for m in before), default=0)
         data = dict(node=node, last_message=-1, content="")
         try:
@@ -238,7 +239,10 @@ class Web:
                 continue
         raise UnconfirmedSend()
 
-    def recipient(self, order, product):
+    def paid_chat(self, order):
+        from bot.orders import order_url
+
+        require(order_url(order.order_id) and order.status == "paid" and order.buyer)
         page = self.page(f"orders/{order.order_id}/")
         require(
             any("Продажи" in a.get_text() for a in page.select("ul.logged li.active a"))
@@ -267,6 +271,16 @@ class Web:
         require(buyer.get_text(strip=True) == order.buyer)
         uid = int(re.fullmatch(r"/users/(\d+)/?", urlsplit(buyer["href"]).path)[1])
         require(uid != self.seller and uid > 0)
+        node = int(
+            page.select_one(
+                ".chat[data-id], .chat-root[data-id], .chat.chat-float[data-id]"
+            )["data-id"]
+        )
+        require(node > 0)
+        return node, uid, page
+
+    def recipient(self, order, product):
+        node, uid, page = self.paid_chat(order)
         params = {
             p.h5.get_text(strip=True): p for p in page.select(".param-item") if p.h5
         }
@@ -275,11 +289,6 @@ class Web:
         require(
             "Количество" not in params
             or params["Количество"].div.get_text(strip=True) == "1"
-        )
-        node = int(
-            page.select_one(
-                ".chat[data-id], .chat-root[data-id], .chat.chat-float[data-id]"
-            )["data-id"]
         )
         require(self.history(node)[0] == uid)
         return node

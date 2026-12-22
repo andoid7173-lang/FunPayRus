@@ -74,6 +74,8 @@ def flush_deliveries(store, settings, api, limit=30):
         button = order_button(order.order_id)
         markup = {'inline_keyboard': [[button]]} if button else None
         if button and settings.role(uid)=='owner' and len(order.order_id)<=48:
+            if order.status == 'paid':
+                markup['inline_keyboard'].append([{'text':'✍️ Написать покупателю','callback_data':'ui:contact:'+order.order_id}])
             markup['inline_keyboard'].append([{'text':'📦 Управлять заказом','callback_data':'ui:order:'+order.order_id}])
         if kind == 'paid':
             title = '🛒 Возможный оплаченный заказ — проверь на FunPay'
@@ -282,7 +284,7 @@ def main():
                         text, buttons = response
                         chat_id = callback['from']['id']
                         try:
-                            if (callback.get('data') or '').startswith('ui:reply:'):
+                            if (callback.get('data') or '').startswith(('ui:reply:', 'ui:contact:')):
                                 api.send(chat_id, text, buttons)
                             else:
                                 api.edit(chat_id, callback['message']['message_id'], text, buttons)

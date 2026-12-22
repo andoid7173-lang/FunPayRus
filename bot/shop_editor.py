@@ -546,6 +546,18 @@ class Editor:
                     else "Новый ответ до 1200 символов. Можно использовать {user}, {seller}, {time}."
                 ),
             )
+        if action == "work":
+            return self.ask(
+                "work",
+                "Введи ежедневные часы работы по Москве. Например 10:30–22:00 или 18:00–02:00. Вне этого времени действует ночное приветствие.",
+            )
+        if action == "clearwork":
+            cfg.pop("work_hours", None)
+            if cfg.get("seller_status") == "auto":
+                cfg["seller_status"] = "unset"
+            return self.suggest(
+                cfg, "Убрать часы работы и выключить автоматический график?", "buyer"
+            )
         if action == "presence":
             rows = [
                 [button(STATES_SELLER[x], "presence_set:" + x) for x in pair]
@@ -553,14 +565,17 @@ class Editor:
             ]
             rows.append(
                 [
-                    button("🌙 Настроить по часам", "hours"),
+                    button("🌙 Часы ночи", "hours"),
                     button("Ночной текст", "copy:night"),
                 ]
             )
+            rows.insert(0, [button("🕐 Часы работы", "work")])
+            if cfg.get("work_hours"):
+                rows.append([button("Убрать часы работы", "clearwork")])
             return screen(
                 "Статус в ответах бота · "
                 + seller_status(cfg)
-                + "\nРучной выбор отменяет расписание. Статус профиля FunPay не меняется.",
+                + "\nРучной статус отменяет автопереключение. Часы работы остаются видны. Статус профиля FunPay не меняется.",
                 rows,
                 "buyer",
             )
@@ -870,13 +885,38 @@ class Editor:
     def input(self, key, text):
         cfg = self.snapshot()
         try:
+            if key == "work":
+                match = re.fullmatch(
+                    r"([01]?\d|2[0-3]):([0-5]\d)\s*[-–—]\s*([01]?\d|2[0-3]):([0-5]\d)",
+                    text.strip(),
+                )
+                if match:
+                    h, m, h2, m2 = map(int, match.groups())
+                    if (h, m) != (h2, m2):
+                        cfg.update(
+                            work_hours=[60 * h + m, 60 * h2 + m2], seller_status="auto"
+                        )
+                        return self.suggest(
+                            cfg,
+                            "Показывать график и автоматически переключать приветствие?\n"
+                            + seller_status(cfg)
+                            + "\nДля показа покупателям включи меню покупателя.",
+                            "buyer",
+                        )
+                return self.ask(
+                    "work",
+                    "Введи разное время начала и конца, например 10:30–22:00 МСК.",
+                )
             if key == "hours":
                 m = re.fullmatch(r"(\d{1,2})\s*[-– ]\s*(\d{1,2})", text.strip())
                 if not m or max(map(int, m.groups())) > 23 or int(m[1]) == int(m[2]):
                     return self.ask(key, "Введи разные часы от 0 до 23, например 23-9.")
+                cfg.pop("work_hours", None)
                 cfg.update(seller_status="auto", night_hours=list(map(int, m.groups())))
                 return self.suggest(
-                    cfg, "Включить расписание? " + seller_status(cfg), "buyer"
+                    cfg,
+                    "Заменить график работы ночными часами? " + seller_status(cfg),
+                    "buyer",
                 )
             if key == "newcmd":
                 name = text.strip().casefold().removeprefix("!")

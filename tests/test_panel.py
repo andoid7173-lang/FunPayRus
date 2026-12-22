@@ -69,6 +69,90 @@ class PanelTest(unittest.TestCase):
             {"from": {"id": 10}, "chat": {"id": 10, "type": "private"}, "text": text}
         )
 
+    def test_paid_contact_alert(self):
+        from bot.__main__ import flush_deliveries
+
+        api = Mock()
+        self.orders.record([])
+        for uid in (10, 20):
+            self.settings.toggle_order_alert(uid)
+        self.orders.record(
+            [Order("ORDER1", "paid", "game", "buyer")], recipients=[10, 20]
+        )
+        self.assertEqual(flush_deliveries(self.orders, self.settings, api), 2)
+        for call in api.send.call_args_list:
+            self.assertEqual(
+                "ui:contact:ORDER1" in str(call.args[2]), call.args[0] == 10
+            )
+        self.assertIn("ui:contact:ORDER1", str(self.click("ui:order:ORDER1")))
+        self.assertIn("🔒", self.click("ui:contact:ORDER1", 20)[0])
+        self.assertIsNone(
+            self.panel.callback(self.event("ui:contact:ORDER1", kind="group"))
+        )
+
+    def draft_job(self):
+        self.orders.record([Order("ORDER1", "paid", "game", "buyer")])
+        self.assertIn("buyer", self.click("ui:contact:ORDER1")[0])
+        confirm = self.send("Привет!\nСпасибо за заказ.")
+        self.assertIn("buyer", confirm[0])
+        self.assertTrue(self.shop.jobs.empty())
+        data = buttons(confirm)[0]["callback_data"]
+        self.click(data)
+        self.click(data)
+        self.assertEqual(self.shop.jobs.qsize(), 1)
+        return self.shop.jobs.get_nowait()
+
+    @unittest.skipUnless(html, "Optional adapter")
+    def test_paid_first_message(self):
+        from bot.shop_api import Web
+
+        self.cfg["chat"] = False
+        web = self.shop.web = Web.__new__(Web)
+        web.seller = self.cfg["seller"]
+        web.page = Mock(return_value=html("""
+        <ul class="logged"><li class="active"><a>Продажи</a></li></ul>
+        <h1>Заказ #ORDER1 <span class="text-info">Оплачен</span></h1>
+        <div class="chat-header"><div class="media-user-name"><a href="/users/12/">buyer</a></div></div>
+        <div class="chat" data-id="15"></div>"""))
+        web.history = Mock(return_value=(12, []))
+        web.runner = Mock(
+            return_value={
+                "objects": [
+                    {
+                        "type": "chat_node",
+                        "id": 15,
+                        "data": {
+                            "messages": [
+                                dict(
+                                    id=11,
+                                    author=web.seller,
+                                    text="Привет!\nСпасибо за заказ.",
+                                )
+                            ]
+                        },
+                    }
+                ]
+            }
+        )
+        self.shop.execute(self.draft_job())
+        web.runner.assert_called_once()
+        self.assertIn("отправлено", self.shop.notify.call_args.args[0])
+        self.assertEqual(self.shop.state("peer:15"), 12)
+        self.assertIsNone(self.shop.stock.reservation("ORDER1"))
+        web.history.return_value = (99, [])
+        self.shop.execute(self.draft_job())
+        web.runner.assert_called_once()
+
+    @unittest.skipUnless(html, "Optional adapter")
+    def test_refund_during_draft(self):
+        job = self.draft_job()
+        self.orders.record([Order("ORDER1", "refunded", "game", "buyer")])
+        self.shop.web.seller = self.cfg["seller"]
+        self.shop.execute(job)
+        self.shop.web.send.assert_not_called()
+        self.assertNotIn("ui:contact:", str(self.click("ui:order:ORDER1")))
+        self.assertIn("Обнови продажи", self.click("ui:contact:ORDER1")[0])
+
     def test_home(self):
         home = self.click("m:home")
         self.assertEqual(
