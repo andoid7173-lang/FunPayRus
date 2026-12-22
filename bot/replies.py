@@ -167,7 +167,9 @@ def resolve_order(sales, peer, name, web=None):
     return order, "ok"
 
 
-def render(template, *, name, peer, node, seller, message, sales, now, web=None):
+def render(
+    template, *, name, peer, node, seller, message, sales, now, web=None, seller_id=None
+):
     """Single pass. Never execute expressions, expand user text or read secrets."""
     dt = datetime.fromtimestamp(now, MOSCOW)
     nickname = clean(name, 70) or "покупатель"
@@ -191,6 +193,11 @@ def render(template, *, name, peer, node, seller, message, sales, now, web=None)
         ),
         "message": clean(message, 250),
         "profile": f"https://funpay.com/users/{peer}/",
+        "seller_url": (
+            f"https://funpay.com/users/{seller_id}/"
+            if seller_id
+            else "профиль продавца"
+        ),
         "chat_url": f"https://funpay.com/chat/?node={node}",
     }
     if any(token_name(m) in ORDER_FIELDS for m in TOKEN.finditer(template)):
@@ -217,6 +224,7 @@ def render(template, *, name, peer, node, seller, message, sales, now, web=None)
             product=clean(o.description, 180) or "товар не указан",
             status=STATES.get(o.status, "уточняется"),
         )
+    template = re.sub(r"#(?=\{order\}|\(order\)|\[order\])", "", template, flags=re.I)
     result = TOKEN.sub(lambda m: values.get(token_name(m), m[0]), template).strip()
     if not result or len(result) > 1500:
         raise ValueError("Reply length")
@@ -235,6 +243,7 @@ def preview(template, message="Тест", paid=True):
         peer=42,
         node=77,
         seller="DemoShop",
+        seller_id=99,
         message=message,
         sales=sales,
         now=datetime.now(MOSCOW).timestamp(),
@@ -242,16 +251,136 @@ def preview(template, message="Тест", paid=True):
 
 
 MENU_DEFAULTS = {
+    "night": "🌙 {user}, сейчас продавец отдыхает. Оставьте вопрос в чате, чтобы он мог ответить позже.",
     "welcome": "👋 {hello}, {user}! Добро пожаловать в {seller}.",
     "call": "🔔 {user}, вызов принят. Опишите вопрос в этом чате, чтобы продавец мог помочь.",
 }
-MENU_COMMANDS = (
-    "💬 Отправьте одну из команд отдельным сообщением\n"
-    "!помощь — показать меню\n"
-    "!заказ — проверить свой заказ\n"
-    "!продавец — позвать продавца"
-)
 CALL = "menu:call"
+COMMANDS = {
+    "товары": (
+        "Ассортимент",
+        "Актуальные предложения — {seller_url} Если ищете конкретный товар, напишите !продавец.",
+    ),
+    "цены": (
+        "Актуальные цены",
+        "Цена указана на странице каждого предложения. Для уточнения напишите !продавец.",
+    ),
+    "инструкция": (
+        "Как получить товар",
+        "Откройте покупку на FunPay и проверьте описание и чат заказа. Нужна помощь? Напишите !продавец.",
+    ),
+    "гарантия": (
+        "Условия гарантии",
+        "Условия зависят от предложения. Проверьте описание лота или уточните условия до оплаты через !продавец.",
+    ),
+    "график": (
+        "Время работы",
+        "Оставьте вопрос в чате. Чтобы позвать продавца, отправьте !продавец.",
+    ),
+    "скидка": (
+        "Акции",
+        "Уточнить наличие скидки на конкретный товар можно через !продавец.",
+    ),
+}
+RESERVED = {
+    "помощь",
+    "меню",
+    "help",
+    "заказ",
+    "order",
+    "продавец",
+    "оператор",
+    "seller",
+    "статус",
+}
+STATES_SELLER = {
+    "online": "🟢 Онлайн",
+    "away": "🟡 Отошёл",
+    "sleep": "🌙 Сплю",
+    "auto": "По расписанию",
+    "unset": "Статус не указан",
+}
+ALERTS = {"smart": "Только важное", "all": "Все сообщения", "calls": "Вызовы и диалоги"}
+
+
+def alert_mode(cfg):
+    return cfg.get("chat_alerts") or (
+        "calls"
+        if cfg.get("calls_only")
+        else "smart" if cfg.get("buyer_menu") else "all"
+    )
+
+
+def commands(cfg):
+    return {**COMMANDS, **cfg.get("commands", {})}
+
+
+def validate_options(cfg):
+    if (
+        cfg.get("seller_status", "unset") not in STATES_SELLER
+        or cfg.get("chat_alerts", "smart") not in ALERTS
+    ):
+        raise ValueError()
+    reminder = cfg.get("reminder", 0)
+    if type(reminder) is not int or reminder not in (0, 5, 10, 15):
+        raise ValueError()
+    hours = cfg.get("night_hours", [23, 9])
+    if (
+        not isinstance(hours, list)
+        or len(hours) != 2
+        or hours[0] == hours[1]
+        or any(type(h) is not int or not 0 <= h <= 23 for h in hours)
+    ):
+        raise ValueError()
+    if not isinstance(cfg.get("commands", {}), dict) or len(commands(cfg)) > 14:
+        raise ValueError()
+    for name, pair in commands(cfg).items():
+        if (
+            not re.fullmatch(r"[а-яёa-z0-9_]{1,16}", name)
+            or name in RESERVED
+            or not isinstance(pair, (tuple, list))
+            or len(pair) != 2
+        ):
+            raise ValueError()
+        title, body = pair
+        if (
+            not isinstance(title, str)
+            or not 1 <= len(title.strip()) <= 32
+            or "\n" in title
+            or not isinstance(body, str)
+            or not 1 <= len(body.strip()) <= 1200
+        ):
+            raise ValueError()
+    hidden = cfg.get("hidden", [])
+    if not isinstance(hidden, list) or any(x not in commands(cfg) for x in hidden):
+        raise ValueError()
+    if "order_reply" in cfg and not (
+        isinstance(cfg["order_reply"], str)
+        and 1 <= len(cfg["order_reply"].strip()) <= 1200
+    ):
+        raise ValueError()
+
+
+def is_night(cfg, now=None):
+    state = cfg.get("seller_status", "unset")
+    if state != "auto":
+        return state == "sleep"
+    start, end = cfg.get("night_hours", [23, 9])
+    hour = (
+        datetime.now(MOSCOW) if now is None else datetime.fromtimestamp(now, MOSCOW)
+    ).hour
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
+def seller_status(cfg, now=None):
+    state = cfg.get("seller_status", "unset")
+    if state != "auto":
+        return STATES_SELLER[state]
+    start, end = cfg.get("night_hours", [23, 9])
+    night = is_night(cfg, now)
+    return (
+        "🌙 Ночной режим" if night else "☀️ Дневной режим"
+    ) + f" · ночные часы {start:02}:00–{end:02}:00 МСК"
 
 
 class MenuRule(NamedTuple):
@@ -272,20 +401,59 @@ def menu_active(cfg, node):
     return target == -1 or (target > 0 and target == node)
 
 
-def menu_text(cfg, key):
+def menu_text(cfg, key, now=None):
+    if key == "welcome" and is_night(cfg, now):
+        key = "night"
     body = cfg.get("menu_" + key, MENU_DEFAULTS[key])
-    return body + "\n\n" + MENU_COMMANDS if key == "welcome" else body
+    status = seller_status(cfg, now)
+    if key in ("welcome", "night"):
+        # Old greetings sometimes contain an entire manually pasted command list.
+        if len(set(re.findall(r"![а-яёa-z0-9_]+", body.casefold()))) >= 2:
+            body = MENU_DEFAULTS[key]
+        rows = ["!помощь — меню", "!заказ — статус заказа"]
+        rows.extend(
+            f"!{name} — {title}"
+            for name, (title, _) in commands(cfg).items()
+            if name not in cfg.get("hidden", [])
+        )
+        rows.append("!статус — статус продавца")
+        rows.append("!продавец — позвать продавца")
+        listing = "\n".join(rows)
+        if len(body) + len(listing) + len(status) > 1440:
+            body = MENU_DEFAULTS[key]
+        body += "\n\n" + listing
+    if cfg.get("seller_status", "unset") != "unset":
+        body += "\n\n" + status
+    return body
 
 
-def buyer_rule(cfg, node, text, first):
+def buyer_rule(cfg, node, text, first, now=None):
     if menu_active(cfg, node):
         command = text.strip().casefold().rstrip(".!?")
         if command in ("!продавец", "!оператор", "!seller"):
-            return MenuRule(CALL, menu_text(cfg, "call"))
+            return MenuRule(CALL, menu_text(cfg, "call", now))
         if command in ("!заказ", "!order") or ORDER_REQUEST.fullmatch(text.strip()):
-            return MenuRule("menu:order", EXAMPLES["Статус заказа"][1])
+            return MenuRule(
+                "menu:order", cfg.get("order_reply", EXAMPLES["Статус заказа"][1])
+            )
         if command in ("!помощь", "!меню", "!help", "помощь", "меню"):
-            return MenuRule("menu:help", menu_text(cfg, "welcome"))
+            return MenuRule("menu:help", menu_text(cfg, "welcome", now))
+        if command == "!статус":
+            return MenuRule("menu:status", seller_status(cfg, now))
+        if command.startswith("!"):
+            name = command[1:]
+            if name in commands(cfg) and name not in cfg.get("hidden", []):
+                template = commands(cfg)[name][1]
+                if name == "график" and cfg.get("seller_status", "unset") != "unset":
+                    template = seller_status(cfg, now) + "\n" + template
+                return MenuRule("cmd:" + name, template)
+            legacy = match_rule(cfg, text, False)
+            if legacy and legacy[0] != "@any" and name not in cfg.get("hidden", []):
+                return legacy
+            return MenuRule(
+                "menu:unknown",
+                "Команда не найдена. Напишите !помощь, чтобы увидеть список.",
+            )
         if first or cfg["buyer_menu"] > 0:
-            return MenuRule("menu:welcome", menu_text(cfg, "welcome"))
+            return MenuRule("menu:welcome", menu_text(cfg, "welcome", now))
     return match_rule(cfg, text, first)
