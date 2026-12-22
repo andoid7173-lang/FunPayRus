@@ -7,7 +7,15 @@ import time
 
 from bot.commands import btn
 from bot.shop import validate, money
-from bot.replies import EXAMPLES, preview, valid_trigger, match_rule
+from bot.replies import (
+    EXAMPLES,
+    preview,
+    valid_trigger,
+    buyer_rule,
+    menu_text,
+    valid_menu_text,
+    MenuRule,
+)
 from bot.stock import StockError, StockStore
 
 MODULES = {
@@ -215,7 +223,8 @@ class Editor:
             title += " · " + (
                 "включён" if cfg.get("faq") and cfg.get("chat") else "неактивен"
             )
-            if items:
+            rows.append([button("💬 Меню покупателя", "buyer")])
+            if items or cfg.get("buyer_menu"):
                 rows.append(
                     [
                         button(
@@ -262,7 +271,9 @@ class Editor:
                 )
             if flag == "raise" and not cfg["sections"]:
                 return screen("Сначала выбери разделы.", back="raise")
-            if flag == "faq" and (not cfg["answers"] or not cfg.get("chat")):
+            if flag == "faq" and (
+                not (cfg["answers"] or cfg.get("buyer_menu")) or not cfg.get("chat")
+            ):
                 return screen(
                     "Добавь вопрос и ответ, затем включи чаты в главном меню.",
                     back="faq",
@@ -435,6 +446,93 @@ class Editor:
             if kind not in ("products", "answers"):
                 raise ValueError()
             return self.listing(cfg, kind, int(offset))
+        if action == "buyer":
+            target = cfg.get("buyer_menu", 0)
+            mode = (
+                "Все чаты"
+                if target == -1
+                else (
+                    "Тест · " + self.shop.chat_label(target) if target else "Выключено"
+                )
+            )
+            if target and not (cfg.get("chat") and cfg.get("faq")):
+                mode += " · на паузе, включи чаты и автоответчик"
+            quiet = target == -1 and cfg.get("calls_only")
+            status = "Вызовы и диалоги" if quiet else "Все сообщения"
+            rows = [
+                [
+                    button("🧪 Тест в чате", "testchat"),
+                    button("Все чаты", "audience:-1"),
+                ],
+                [
+                    button("✏️ Приветствие", "copy:welcome"),
+                    button("✏️ Вызов", "copy:call"),
+                ],
+            ]
+            if target == -1:
+                rows.append([button("Уведомления · " + status, "alerts")])
+            if target:
+                rows.append([button("Отключить меню", "audience:0")])
+            return screen(
+                f"💬 Меню покупателя · {mode}\nУведомления · {status}\n"
+                "В тестовом чате меню приходит на любой обычный текст. Во всех чатах — при первом обращении или по !помощь. После вызова бот молчит 15 минут.\n\n"
+                + preview(menu_text(cfg, "welcome"))
+                + "\n\nОтвет на !продавец\n"
+                + preview(menu_text(cfg, "call")),
+                rows,
+                "faq",
+            )
+        if action == "testchat":
+            rows = [
+                [button(f"{name[:40]} · {node}", f"audience:{node}")]
+                for node, name in self.shop.recent_chats()
+            ]
+            return screen(
+                "Выбери чат для настоящей отправки. Если список пуст, включи чаты и напиши с аккаунта покупателя.",
+                rows,
+                "buyer",
+            )
+        if action == "audience":
+            target = int(arg)
+            if target not in (-1, 0) and target not in dict(self.shop.recent_chats()):
+                return screen("Выбери чат заново.", back="buyer")
+            cfg["buyer_menu"] = target
+            cfg["calls_only"] = False
+            if target:
+                if not self.shop.can_connect:
+                    return screen("Проверь подключение FunPay.", back="buyer")
+                mode = (
+                    "во всех чатах при первом обращении"
+                    if target == -1
+                    else "на любой обычный текст в чате " + self.shop.chat_label(target)
+                )
+                label = f"Включить чаты, автоответчик и меню {mode}? Покупатели получат реальные ответы. Включатся все активные правила и уведомления."
+                cfg.update(chat=True, faq=True)
+            else:
+                label = (
+                    "Отключить меню? Обычные правила и пересылка сообщений останутся."
+                )
+                if not cfg["answers"]:
+                    cfg["faq"] = False
+            return self.suggest(cfg, label, "buyer")
+        if action == "alerts" and cfg.get("buyer_menu") == -1:
+            cfg["calls_only"] = not cfg.get("calls_only", False)
+            label = (
+                "Скрыть обычные сообщения? Останутся вызовы !продавец, переписка 15 минут после вызова и ошибки отправки."
+                if cfg["calls_only"]
+                else "Присылать все сообщения?"
+            )
+            return self.suggest(cfg, label, "buyer")
+        if action == "copy" and arg in ("welcome", "call"):
+            return self.ask(
+                "copy:" + arg,
+                "Введи текст до 800 символов. Можно использовать {hello}, {user}, {seller}. Поля заказа доступны отдельно по !заказ."
+                + (
+                    " Список команд добавится автоматически."
+                    if arg == "welcome"
+                    else ""
+                ),
+            )
         if action == "variables":
             return screen(
                 "🔤 Переменные шаблона\n\n"
@@ -516,7 +614,7 @@ class Editor:
                         x for x in cfg.get("faq_disabled", []) if x != name
                     ]
                 del cfg[self.kind][name]
-                if not cfg[self.kind]:
+                if not cfg[self.kind] and not (dest == "faq" and cfg.get("buyer_menu")):
                     for flag in (
                         ("stock", "prices", "delivery")
                         if dest == "products"
@@ -613,14 +711,30 @@ class Editor:
     def input(self, key, text):
         cfg = self.snapshot()
         try:
+            if key in ("copy:welcome", "copy:call"):
+                if not valid_menu_text(text):
+                    return self.ask(
+                        key, "Нужен текст до 800 символов без переменных заказа."
+                    )
+                field = key.split(":")[1]
+                cfg["menu_" + field] = text
+                return self.suggest(
+                    cfg,
+                    "Сохранить текст?\n\n" + preview(menu_text(cfg, field)),
+                    "buyer",
+                )
             if key == "simulate":
-                rule = match_rule(cfg, text, True)
+                rule = buyer_rule(cfg, cfg.get("buyer_menu", 0), text, True)
                 if not rule:
                     return screen(
                         "Совпадений нет.", [[button("Ещё проверка", "simulate")]], "faq"
                     )
                 out, kb = self.demo(rule[1], text)
-                return "Правило · " + rule[0][:80] + "\n" + out, kb
+                return (
+                    "Меню покупателя"
+                    if isinstance(rule, MenuRule)
+                    else "Правило · " + rule[0][:80]
+                ) + "\n" + out, kb
             if key == "seconds":
                 if (
                     not text.isascii()
