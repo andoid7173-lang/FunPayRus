@@ -10,7 +10,7 @@ from pathlib import Path
 
 from bot.stock import StockStore
 from bot.inbox import card, sales_page
-from bot.replies import match_rule, render
+from bot.replies import CALL, MenuRule, valid_menu_text, buyer_rule, menu_active, render
 from bot.order_audit import AuditStore
 
 HELP = (
@@ -49,6 +49,16 @@ def validate(cfg):
             raise ValueError()
     if not isinstance(cfg.get("answers", {}), dict):
         raise ValueError()
+    target = cfg.get("buyer_menu", 0)
+    if (
+        type(target) is not int
+        or target < -1
+        or type(cfg.get("calls_only", False)) is not bool
+    ):
+        raise ValueError()
+    for field in ("menu_welcome", "menu_call"):
+        if field in cfg and not valid_menu_text(cfg[field]):
+            raise ValueError()
     delay = cfg.get("faq_delay", 300)
     muted = cfg.get("faq_disabled", [])
     if (
@@ -153,6 +163,10 @@ class Shop:
                 "answers",
                 "faq_disabled",
                 "faq_delay",
+                "buyer_menu",
+                "calls_only",
+                "menu_welcome",
+                "menu_call",
             )
         }
         validate(cfg)
@@ -368,21 +382,25 @@ class Shop:
         return "\n".join(lines)[:3800] or "Нет товаров."
 
     def auto_reply(
-        self, web, node, peer, name, text, snapshot, first, now, mid, generation
+        self, web, node, peer, name, text, snapshot, rule, now, mid, generation
     ):
         cfg = self.cfg
         if not (cfg.get("chat") and cfg.get("faq") and text):
             return ""
-        rule = match_rule(cfg, text, first)
         if not rule:
             return ""
         trigger, template = rule
-        key = f"rule:{node}:{trigger}"
+        built_in = isinstance(rule, MenuRule)
+        key = f"builtin:{node}:{trigger}" if built_in else f"rule:{node}:{trigger}"
         last = self.state(key)
         global_last = self.state(f"faq:{node}")
         if self.state(f"autoreplied:{node}") >= mid:
             return "Автоответ уже обработан."
-        if (last and now - last < cfg.get("faq_delay", 300)) or (
+        if built_in:
+            # A buyer can choose a command immediately after the greeting.
+            if last and now - last < 10:
+                return "Меню · пауза повтора 10 с."
+        elif (last and now - last < cfg.get("faq_delay", 300)) or (
             global_last and now - global_last < 10
         ):
             return "Автоответ пропущен · пауза между ответами."
@@ -471,10 +489,31 @@ class Shop:
                             (node, peer, name[:70], now),
                         )
                     details, markup = card(node, peer, name, text, snapshot)
-                    if msg is messages[-1] and body and not media:
-                        first = initial and not any(
-                            int(m["author"]) > 0 for m in messages[:-1]
+                    cfg = self.cfg
+                    active = cfg.get("faq") and menu_active(cfg, node)
+                    handover = active and self.state(f"operator:{node}") > now
+                    first = initial and not any(
+                        int(m["author"]) > 0
+                        and (not active or int(m["author"]) != peer)
+                        for m in messages[:-1]
+                    )
+                    rule = (
+                        buyer_rule(cfg, node, body, first)
+                        if cfg.get("faq") and body and not media
+                        else None
+                    )
+                    calling = (
+                        active and isinstance(rule, MenuRule) and rule.trigger == CALL
+                    )
+                    if calling:
+                        details = (
+                            "🔔 Вызов продавца · 15 мин без автоответов\n" + details
                         )
+                        self.state(f"operator:{node}", now + 900)
+                    elif handover:
+                        details = "💬 Диалог с продавцом\n" + details
+                    result = ""
+                    if msg is messages[-1] and body and not media and not handover:
                         result = self.auto_reply(
                             web,
                             node,
@@ -482,14 +521,23 @@ class Shop:
                             name,
                             body,
                             snapshot,
-                            first,
+                            rule,
                             now,
                             mid,
                             generation,
                         )
                         if result:
                             details = details[:3400] + "\n\n" + result
-                    self.notify(details, markup)
+                    quiet = (
+                        active and cfg.get("buyer_menu") == -1 and cfg.get("calls_only")
+                    )
+                    if (
+                        not quiet
+                        or calling
+                        or handover
+                        or result.startswith(("🟡", "Автоответ пропущен · проверь"))
+                    ):
+                        self.notify(details, markup)
                     self.state(key, mid)
                 self.failed_nodes.pop(node, None)
             except Exception:
