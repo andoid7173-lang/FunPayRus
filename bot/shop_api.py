@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import time
 from urllib.parse import urlsplit, parse_qs
 
 import requests
@@ -17,6 +18,10 @@ def require(condition):
 
 def html(raw):
     return BeautifulSoup(raw, "html.parser")
+
+
+class UnconfirmedSend(Exception):
+    """The write may have succeeded. Never retry automatically."""
 
 
 class Web:
@@ -97,24 +102,68 @@ class Web:
             chat["messages"], key=lambda m: int(m["id"])
         )
 
+    def _matches(self, messages, after, text):
+        """Require a new seller message, even when the response repeats history."""
+
+        def canonical(value):
+            return value.replace("\r\n", "\n").replace("\xa0", " ").strip()
+
+        for msg in messages:
+            try:
+                if int(msg["id"]) <= after or int(msg["author"]) != self.seller:
+                    continue
+                body = html(msg["html"]).select_one(".message-text")
+                if body is None:
+                    continue
+                for br in body.find_all("br"):
+                    br.replace_with("\n")
+                if canonical(body.get_text()) == canonical(text):
+                    return True
+            except (TypeError, KeyError, ValueError):
+                continue
+        return False
+
     def send(self, node, text):
+        # Establish the boundary BEFORE the only write. A prior identical reply
+        # must never count as confirmation of the current attempt.
+        peer, before = self.history(node)
+        after = max((int(m["id"]) for m in before), default=0)
         data = dict(node=node, last_message=-1, content="")
-        result = self.runner(
-            dict(type="chat_node", id=node, tag="00000000", data=data),
-            dict(action="chat_message", data=dict(data, content=text)),
-        )
-        require(result.get("response") and not result["response"].get("error"))
-        for obj in result["objects"]:
-            if obj["type"] == "chat_node" and str(obj["id"]) == str(node):
-                for msg in obj["data"]["messages"]:
-                    body = html(msg["html"]).select_one(".message-text")
-                    if (
-                        int(msg["author"]) == self.seller
-                        and body
-                        and body.get_text() == text
-                    ):
+        try:
+            result = self.runner(
+                dict(type="chat_node", id=node, tag="00000000", data=data),
+                dict(action="chat_message", data=dict(data, content=text)),
+            )
+            for obj in result.get("objects", []):
+                if obj.get("type") == "chat_node" and str(obj.get("id")) == str(node):
+                    if self._matches(obj["data"]["messages"], after, text):
                         return
-        raise ValueError("Unconfirmed message")
+        except (
+            requests.RequestException,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ):
+            # A timeout or incomplete response can occur after acceptance.
+            pass
+        for delay in (0.4, 1.2):
+            time.sleep(delay)
+            try:
+                actual, messages = self.history(node)
+                if actual != peer:
+                    break
+                if self._matches(messages, after, text):
+                    return
+            except (
+                requests.RequestException,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            ):
+                continue
+        raise UnconfirmedSend()
 
     def recipient(self, order, product):
         page = self.page(f"orders/{order.order_id}/")
