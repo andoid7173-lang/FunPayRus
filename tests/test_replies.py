@@ -224,3 +224,92 @@ class Rules(unittest.TestCase):
                 f'<div class="chat-header"><div class="media-user-name"><a href="/users/{uid}/">Buyer</a></div></div>'
             )
             self.assertEqual("SAME12" in render("{order}", **data), uid == 20)
+
+    def test_buyer_settings(self):
+        self.assertIn("Меню покупателя", str(self.click("faq")))
+        self.assertIn("Выбери чат заново", self.click("audience:123")[0])
+        self.click("copy:welcome")
+        self.assertIn("без переменных", self.send("{order}")[0])
+        self.confirm(self.send("Здравствуйте, {user}"))
+        self.confirm(self.click("audience:-1"))
+        self.assertIn("Здравствуйте, Player", self.click("buyer")[0])
+        self.confirm(self.click("alerts"))
+        saved = Shop(self.store, 10, Mock(), {}).cfg
+        self.assertEqual(saved["buyer_menu"], -1)
+        self.assertTrue(saved["calls_only"])
+        self.assertIn("!продавец", self.click("buyer")[0])
+        self.click("simulate")
+        self.assertIn("вызов принят", self.send("!продавец")[0])
+        self.confirm(self.click("audience:0"))
+        self.assertFalse(self.shop.cfg["buyer_menu"])
+        self.assertFalse(self.shop.cfg["calls_only"])
+        self.assertTrue(self.shop.cfg["faq"])
+        self.web.send.assert_not_called()
+
+    def incoming(self, text, now):
+        self.messages.append(dict(id=self.messages[-1]["id"] + 1, author=20, text=text))
+        self.shop.chats(now, self.web)
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_existing_chat_test_only(self):
+        self.shop.chats(1000, self.web)
+        self.assertIn("Buyer", str(self.click("testchat")))
+        self.confirm(self.click("audience:33"))
+        self.incoming("проверка", 1001)
+        self.assertIn("!продавец", self.web.send.call_args.args[1])
+        self.assertIn("проверка", self.shop.notify.call_args.args[0])
+        self.incoming("ещё", 1003)
+        self.assertEqual(self.web.send.call_count, 2)
+        self.incoming("ещё", 1011)
+        self.assertEqual(self.web.send.call_count, 3)
+        self.web.chats.return_value = [(34, "Other")]
+        self.incoming("обычный текст", 1020)
+        self.assertEqual(self.web.send.call_count, 3)
+        self.incoming("test", 1030)
+        self.web.send.assert_called_with(34, "Привет, Other!")
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_handover_quiet(self):
+        self.shop.cfg.update(buyer_menu=-1, calls_only=True)
+        self.shop.chats(1000, self.web)
+        self.assertIn("!заказ", self.web.send.call_args.args[1])
+        self.incoming("!помощь", 1001)
+        self.incoming("!заказ", 1002)
+        self.assertIn("номер заказа", self.web.send.call_args.args[1])
+        self.shop.notify.assert_not_called()
+        self.incoming("!продавец", 1003)
+        self.assertEqual(self.web.send.call_count, 4)
+        self.assertIn("вызов принят", self.web.send.call_args.args[1])
+        details, kb = self.shop.notify.call_args.args
+        self.assertIn("Вызов продавца", details)
+        self.assertIn("ui:reply:33", str(kb))
+        self.incoming("test", 1030)
+        self.assertEqual(self.shop.notify.call_count, 2)
+        self.assertEqual(self.web.send.call_count, 4)
+        self.incoming("test", 1904)
+        self.web.send.assert_called_with(33, "Привет, Buyer!")
+        self.assertEqual(self.shop.notify.call_count, 2)
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_call_retry(self):
+        self.shop.cfg.update(buyer_menu=-1, calls_only=True)
+        self.messages.clear()
+        self.messages.append(dict(id=30, author=20, text="!продавец"))
+        self.shop.notify.side_effect = [TimeoutError(), None]
+        self.assertRaises(ValueError, self.shop.chats, 1000, self.web)
+        self.shop.chats(1005, self.web)
+        self.web.send.assert_called_once()
+        self.assertEqual(self.shop.notify.call_count, 2)
+        self.assertIn("Вызов продавца", self.shop.notify.call_args.args[0])
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_old_chat_and_disabled(self):
+        self.shop.cfg.update(buyer_menu=-1, calls_only=True)
+        self.messages.insert(0, dict(id=9, author=100, text="Здравствуйте"))
+        self.shop.chats(1000, self.web)
+        self.web.send.assert_called_with(33, "Привет, Buyer!")
+        self.shop.cfg["faq"] = False
+        self.incoming("!продавец", 1040)
+        self.web.send.assert_called_once()
+        self.shop.notify.assert_called_once()
+        self.assertNotIn("Вызов продавца", self.shop.notify.call_args.args[0])
