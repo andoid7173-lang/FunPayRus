@@ -1,6 +1,6 @@
-# Магазин FunPayRus · экспериментальная ветка
+# Магазин FunPayRus · 0.4.4b1
 
-Ветка `feature/shop-automation` добавляет к панели команды владельца в личном чате с ботом. Внешние модули изначально выключены. Они используют неофициальный веб-интерфейс FunPay на русском языке. Локальные тесты используют вымышленные ответы. На реальном сайте разметка и доступность функций могут отличаться. Сначала проверь всё на отдельном тестовом VPS и тестовом лоте без ценных товаров.
+Функции магазина входят в основную ветку `main`. Настройки доступны владельцу в личном чате с ботом. Внешние модули изначально выключены. Они используют неофициальный веб-интерфейс FunPay на русском языке. Локальные тесты используют вымышленные ответы. На реальном сайте разметка и доступность функций могут отличаться. Сначала проверь всё на отдельном тестовом VPS и тестовом лоте без ценных товаров.
 
 ## Что изменилось в 0.4.4b1
 
@@ -96,7 +96,7 @@ sudo apt install -y ca-certificates git python3 python3-bs4 python3-requests nan
 **Новая установка** в пустой каталог
 
 ```bash
-sudo git clone -b feature/shop-automation https://github.com/andoid7173-lang/FunPayRus.git /opt/funpayrus
+sudo git clone -b main https://github.com/andoid7173-lang/FunPayRus.git /opt/funpayrus
 cd /opt/funpayrus
 python3 -m unittest discover -s tests
 sudo bash install.sh
@@ -116,16 +116,16 @@ sudo git rev-parse HEAD
 Запиши хеш для отката. Если есть изменённые файлы или origin указывает на другой проект, сначала сохрани и согласуй изменения. Для чистой копии этого репозитория выполни следующие команды по очереди. При ошибке остановись. Архив содержит секреты, храни его приватно.
 
 ```bash
-sudo git fetch origin feature/shop-automation
+sudo git fetch origin main
 sudo systemctl stop funpayrus
 sudo sh -c 'umask 077; tar -czf /root/funpayrus-$(date +%Y%m%d-%H%M%S).tgz -C / etc/funpayrus var/lib/funpayrus'
-sudo git switch feature/shop-automation
-sudo git pull --ff-only origin feature/shop-automation
+sudo git switch main
+sudo git pull --ff-only origin main
 python3 -m unittest discover -s tests
 sudo systemctl start funpayrus
 ```
 
-Если локальная ветка ещё не создана и Git не находит её, выполни `sudo git switch -c feature/shop-automation FETCH_HEAD` после fetch. При использовании Outlook проверь интерпретатор через `sudo systemctl show funpayrus -p ExecStart`. Если служба работает из .venv, установи зависимости туда через `sudo /opt/funpayrus/.venv/bin/python -m pip install beautifulsoup4 requests` и перезапусти службу. Не запускай scripts/update.sh для этой ветки.
+Если локальная ветка ещё не создана и Git не находит её, выполни `sudo git switch -c main FETCH_HEAD` после fetch. При использовании Outlook проверь интерпретатор через `sudo systemctl show funpayrus -p ExecStart`. Если служба работает из .venv, установи зависимости туда через `sudo /opt/funpayrus/.venv/bin/python -m pip install beautifulsoup4 requests` и перезапусти службу.
 
 ## 2. Подключение и проверка
 
