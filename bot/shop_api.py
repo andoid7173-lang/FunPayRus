@@ -189,7 +189,7 @@ class Web:
                     continue
                 value, _ = message_body(msg)
                 if value and canonical(value) == canonical(text):
-                    return True
+                    return int(msg["id"])
             except (TypeError, KeyError, ValueError):
                 continue
         return False
@@ -207,8 +207,9 @@ class Web:
             )
             for obj in result.get("objects", []):
                 if obj.get("type") == "chat_node" and str(obj.get("id")) == str(node):
-                    if self._matches(obj["data"]["messages"], after, text):
-                        return
+                    receipt = self._matches(obj["data"]["messages"], after, text)
+                    if receipt:
+                        return receipt
         except (
             requests.RequestException,
             ValueError,
@@ -224,8 +225,9 @@ class Web:
                 actual, messages = self.history(node)
                 if actual != peer:
                     break
-                if self._matches(messages, after, text):
-                    return
+                receipt = self._matches(messages, after, text)
+                if receipt:
+                    return receipt
             except (
                 requests.RequestException,
                 ValueError,
