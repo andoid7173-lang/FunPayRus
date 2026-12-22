@@ -41,8 +41,11 @@ def validate(cfg):
         raise ValueError()
     if any(type(cfg.get(flag, False)) is not bool for flag in FLAGS):
         raise ValueError()
-    if cfg.get("faq") and not cfg.get("chat"):
-        raise ValueError()
+    for section in cfg.get("sections", []):
+        if any(
+            type(section[k]) is not int or section[k] <= 0 for k in ("game", "node")
+        ):
+            raise ValueError()
     if not isinstance(cfg.get("answers", {}), dict):
         raise ValueError()
     for q, a in cfg.get("answers", {}).items():
@@ -70,13 +73,15 @@ def validate(cfg):
 
 class Shop:
     def __init__(self, orders, owner, notify, cfg):
-        validate(cfg)
         self.cfg, self.orders, self.owner, self.notify = cfg, orders, owner, notify
         self.stock = StockStore(orders.filename)
         self.jobs = queue.Queue(30)
         self.web = None
         self.refresh = 0
-        self.products = cfg.get("products", {})
+        self.operation_lock = threading.Lock()
+        self.generation = 0
+        self.changed = threading.Event()
+        self.inbox_changed = threading.Event()
         self.errors = {}
         self.last_chat_poll = 0
         self.chat_delay = 8
@@ -84,6 +89,8 @@ class Shop:
         self.can_connect = True
         with self.stock.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS shop_preferences(
+                  owner INTEGER PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS shop_chats(
                   node INTEGER PRIMARY KEY, peer INTEGER, name TEXT, seen INTEGER);
                 CREATE TABLE IF NOT EXISTS shop_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
@@ -91,6 +98,12 @@ class Shop:
                   id TEXT PRIMARY KEY, gross INTEGER, cost INTEGER, fee INTEGER, expense INTEGER);
             """)
 
+            saved = db.execute(
+                "SELECT payload FROM shop_preferences WHERE owner=?", (owner,)
+            ).fetchone()
+        if saved:
+            cfg = self.cfg = json.loads(saved[0])
+        validate(cfg)
         self.available = {k for k in FLAGS if k != "chat" and cfg.get(k)}
         for flag in self.available:
             if self.state("paused:" + flag):
@@ -99,11 +112,57 @@ class Shop:
         if override:
             self.cfg["chat"] = override == 1
 
+    @property
+    def products(self):
+        return self.cfg.get("products", {})
+
+    def sections(self):
+        items = self.cfg.get("sections", self.products.values())
+        return {(p["game"], p["node"]): p for p in items}
+
+    def save_preferences(self, candidate):
+        if not self.operation_lock.acquire(blocking=False):
+            raise RuntimeError("Operation in progress")
+        try:
+            self._save(candidate)
+        finally:
+            self.operation_lock.release()
+
+    def _save(self, candidate):
+        """Apply a complete validated snapshot. Do not copy unknown file fields."""
+        cfg = {
+            k: v
+            for k, v in candidate.items()
+            if k in (*FLAGS, "seller", "sections", "products", "interval", "answers")
+        }
+        validate(cfg)
+        if cfg.get("raise") and not cfg.get("sections", cfg["products"]):
+            raise ValueError("No sections")
+        if not self.jobs.empty():
+            raise RuntimeError("Jobs pending")
+        with self.stock.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT OR REPLACE INTO shop_preferences VALUES(?,?)",
+                (self.owner, json.dumps(cfg, ensure_ascii=False)),
+            )
+            db.execute(
+                "DELETE FROM shop_state WHERE k LIKE 'paused:%' OR k='inbox:enabled'"
+            )
+        self.cfg = cfg
+        self.available = {k for k in FLAGS if k != "chat" and cfg.get(k)}
+        self.generation += 1
+        self.refresh = 0
+        self.chat_delay = 8
+        self.changed.set()
+        self.inbox_changed.set()
+
     def set_module(self, flag, enabled):
         if flag not in self.available:
             raise ValueError()
         self.state("paused:" + flag, int(not enabled))
         self.cfg[flag] = enabled
+        self.changed.set()
 
     def toggle_chat(self, enabled):
         if enabled and not self.can_connect:
@@ -112,6 +171,7 @@ class Shop:
             )
         self.state("inbox:enabled", 1 if enabled else 2)
         self.cfg["chat"] = enabled
+        self.inbox_changed.set()
         return (
             "Уведомления о чатах включены."
             if enabled
@@ -207,7 +267,7 @@ class Shop:
             if not self.can_connect:
                 return "Проверь подключение магазина на VPS."
             if not self.cfg.get(flag):
-                return "Модуль выключен на VPS: " + flag
+                return "Модуль выключен. Открой «Магазин → Автоматизация». " + flag
             if cmd == "/answer":
                 if len(parts) < 3 or not parts[1].isdigit() or len(text) > 1500:
                     raise ValueError()
@@ -290,6 +350,7 @@ class Shop:
     def chats(self, now, web=None):
         from bot.shop_api import html
 
+        generation = self.generation
         web = web or self.web
         answers = {
             k.casefold().strip(): v for k, v in self.cfg.get("answers", {}).items()
@@ -298,7 +359,7 @@ class Shop:
         nodes.update(self.failed_nodes)
         snapshot = False
         for node, name in nodes.items():
-            if not self.cfg.get("chat"):
+            if generation != self.generation or not self.cfg.get("chat"):
                 return
             try:
                 peer, messages = web.history(node)
@@ -321,7 +382,7 @@ class Shop:
                             snapshot = sales_page(web)
                         except Exception:
                             snapshot = None
-                    if not self.cfg.get("chat"):
+                    if generation != self.generation or not self.cfg.get("chat"):
                         return
                     with self.stock.connect() as db:
                         db.execute(
@@ -332,7 +393,8 @@ class Shop:
                     self.state(key, mid)
                     reply = answers.get(text.strip().casefold())
                     if (
-                        self.cfg.get("chat")
+                        generation == self.generation
+                        and self.cfg.get("chat")
                         and self.cfg.get("faq")
                         and body
                         and reply
@@ -350,7 +412,10 @@ class Shop:
         self.chat_delay = 8
 
     def scheduled(self, now):
+        generation = self.generation
         for sku, p in self.products.items():
+            if self.generation != generation:
+                return
             if self.cfg.get("stock") and p.get("disable_empty") is True:
                 key = "off:" + str(p["lot"])
                 if now >= self.state(key):
@@ -368,6 +433,9 @@ class Shop:
                             )
 
                     self.attempt("Склад " + sku, check)
+        for p in self.sections().values():
+            if self.generation != generation:
+                return
             if self.cfg.get("raise"):
                 key = f"raise:{p['game']}:{p['node']}"
                 if now >= self.state(key):
@@ -382,7 +450,7 @@ class Shop:
                             + ("ожидание площадки" if wait else "поднят")
                         )
 
-                    self.attempt("Поднятие " + sku, lift)
+                    self.attempt("Поднятие раздела " + str(p["node"]), lift)
 
     def attempt(self, label, action, urgent=False):
         try:
@@ -396,11 +464,11 @@ class Shop:
                         return
                     if label == "Чаты":
                         self.notify(
-                            "Ошибка опроса чатов. Проверь FunPay и seller в shop.json. Повторю автоматически."
+                            "Ошибка опроса чатов. Проверь аккаунт в «Магазин → Автоматизация». Повторю автоматически."
                         )
                     elif label == "Вход FunPay":
                         self.notify(
-                            "Ошибка входа магазина. Проверь подключение FunPay и seller в настройках."
+                            "Ошибка входа магазина. Выбери «Магазин → Автоматизация → Определить аккаунт»."
                         )
                     else:
                         self.notify(
@@ -465,33 +533,44 @@ class Shop:
 
         web = None
         refresh = 0
+        version = -1
         while not stop.is_set():
+            self.inbox_changed.clear()
             if not self.cfg.get("chat"):
                 stop.wait(1)
                 continue
 
             def check():
-                nonlocal web, refresh
-                if time.monotonic() >= refresh:
+                nonlocal web, refresh, version
+                if time.monotonic() >= refresh or version != self.generation:
+                    version = self.generation
+                    refresh = 0
                     web = Web(self.cfg.get("seller"))
                     refresh = time.monotonic() + 1800
-                self.chats(int(time.time()), web)
+                if version == self.generation:
+                    self.chats(int(time.time()), web)
 
             self.chat_delay = min(120, self.chat_delay * 2)
             self.attempt("Чаты", check)
-            stop.wait(self.chat_delay)
+            self.inbox_changed.wait(self.chat_delay)
 
     def run(self, stop):
         from bot.shop_api import Web
 
         next_poll = 0
+        version = -1
         while not stop.is_set():
+            if self.changed.is_set():
+                self.changed.clear()
+                next_poll = 0
             if self.jobs.empty() and not (
                 self.cfg.get("stock") or self.cfg.get("raise")
             ):
                 stop.wait(1)
                 continue
-            if time.time() >= self.refresh:
+            if time.time() >= self.refresh or version != self.generation:
+                version = self.generation
+                self.refresh = 0
 
                 def login():
                     self.web = Web(self.cfg.get("seller"))
@@ -499,8 +578,10 @@ class Shop:
 
                 self.attempt("Вход FunPay", login)
                 if time.time() >= self.refresh:
-                    stop.wait(60)
+                    self.changed.wait(60)
                     continue
+            if version != self.generation:
+                continue
             if time.time() >= next_poll:
                 self.attempt(
                     "Проверка магазина", lambda: self.scheduled(int(time.time()))
@@ -510,7 +591,18 @@ class Shop:
                 job = self.jobs.get(timeout=1)
             except queue.Empty:
                 continue
-            self.attempt(" ".join(job[1].split()[:2]), lambda: self.execute(job), True)
+            with self.operation_lock:
+                if version != self.generation:
+                    self.attempt(
+                        "Смена настроек",
+                        lambda: self.notify(
+                            "Настройки изменились. Операция отменена, проверь заказ."
+                        ),
+                    )
+                    continue
+                self.attempt(
+                    " ".join(job[1].split()[:2]), lambda: self.execute(job), True
+                )
 
 
 def start(orders, owner, api, stop):
@@ -519,7 +611,13 @@ def start(orders, owner, api, stop):
 
     path = Path("/etc/funpayrus/shop.json")
     try:
-        cfg = json.loads(path.read_text()) if path.exists() else {}
+        try:
+            cfg = json.loads(path.read_text()) if path.exists() else {}
+            if not isinstance(cfg, dict):
+                raise ValueError()
+            validate(cfg)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError):
+            cfg = {}
         shop = Shop(orders, owner, notify, cfg)
         try:
             from bot.shop_api import Web
@@ -534,7 +632,7 @@ def start(orders, owner, api, stop):
             threading.Thread(
                 target=shop.run, args=(stop,), daemon=True, name="shop"
             ).start()
-        elif any(cfg.get(k) for k in FLAGS):
+        elif any(shop.cfg.get(k) for k in FLAGS):
             notify(
                 "Нет подключения магазина. Проверь Golden Key и пакеты python3-bs4, python3-requests."
             )
