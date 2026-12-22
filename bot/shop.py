@@ -10,7 +10,16 @@ from pathlib import Path
 
 from bot.stock import StockStore
 from bot.inbox import card, sales_page
-from bot.replies import CALL, MenuRule, valid_menu_text, buyer_rule, menu_active, render
+from bot.replies import (
+    alert_mode,
+    validate_options,
+    CALL,
+    MenuRule,
+    valid_menu_text,
+    buyer_rule,
+    menu_active,
+    render,
+)
 from bot.order_audit import AuditStore
 
 HELP = (
@@ -49,6 +58,7 @@ def validate(cfg):
             raise ValueError()
     if not isinstance(cfg.get("answers", {}), dict):
         raise ValueError()
+    validate_options(cfg)
     target = cfg.get("buyer_menu", 0)
     if (
         type(target) is not int
@@ -56,7 +66,7 @@ def validate(cfg):
         or type(cfg.get("calls_only", False)) is not bool
     ):
         raise ValueError()
-    for field in ("menu_welcome", "menu_call"):
+    for field in ("menu_welcome", "menu_call", "menu_night"):
         if field in cfg and not valid_menu_text(cfg[field]):
             raise ValueError()
     delay = cfg.get("faq_delay", 300)
@@ -114,6 +124,8 @@ class Shop:
                 CREATE TABLE IF NOT EXISTS shop_chats(
                   node INTEGER PRIMARY KEY, peer INTEGER, name TEXT, seen INTEGER);
                 CREATE TABLE IF NOT EXISTS shop_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS shop_reminders(
+                  node INTEGER PRIMARY KEY, peer INTEGER, mid INTEGER, due INTEGER, ack INTEGER);
                 CREATE TABLE IF NOT EXISTS shop_ledger(
                   id TEXT PRIMARY KEY, gross INTEGER, cost INTEGER, fee INTEGER, expense INTEGER);
             """)
@@ -167,6 +179,14 @@ class Shop:
                 "calls_only",
                 "menu_welcome",
                 "menu_call",
+                "menu_night",
+                "commands",
+                "hidden",
+                "night_hours",
+                "seller_status",
+                "chat_alerts",
+                "reminder",
+                "order_reply",
             )
         }
         validate(cfg)
@@ -183,6 +203,15 @@ class Shop:
             db.execute(
                 "DELETE FROM shop_state WHERE k LIKE 'paused:%' OR k='inbox:enabled'"
             )
+            if (
+                not cfg.get("reminder")
+                or cfg.get("reminder") != self.cfg.get("reminder")
+                or any(
+                    cfg.get(k) != self.cfg.get(k)
+                    for k in ("buyer_menu", "chat", "faq", "seller")
+                )
+            ):
+                db.execute("DELETE FROM shop_reminders")
         self.cfg = cfg
         self.available = {k for k in FLAGS if k != "chat" and cfg.get(k)}
         self.generation += 1
@@ -386,24 +415,24 @@ class Shop:
     ):
         cfg = self.cfg
         if not (cfg.get("chat") and cfg.get("faq") and text):
-            return ""
+            return False, ""
         if not rule:
-            return ""
+            return False, ""
         trigger, template = rule
         built_in = isinstance(rule, MenuRule)
         key = f"builtin:{node}:{trigger}" if built_in else f"rule:{node}:{trigger}"
         last = self.state(key)
         global_last = self.state(f"faq:{node}")
         if self.state(f"autoreplied:{node}") >= mid:
-            return "Автоответ уже обработан."
+            return True, "Автоответ уже обработан."
         if built_in:
             # A buyer can choose a command immediately after the greeting.
             if last and now - last < 10:
-                return "Меню · пауза повтора 10 с."
+                return True, "Меню · пауза повтора 10 с."
         elif (last and now - last < cfg.get("faq_delay", 300)) or (
             global_last and now - global_last < 10
         ):
-            return "Автоответ пропущен · пауза между ответами."
+            return True, "Автоответ пропущен · пауза между ответами."
         try:
             reply = render(
                 template,
@@ -411,25 +440,95 @@ class Shop:
                 peer=peer,
                 node=node,
                 seller=getattr(web, "username", ""),
+                seller_id=cfg["seller"],
                 message=text,
                 sales=snapshot,
                 now=now,
                 web=web,
             )
         except ValueError:
-            return "Автоответ пропущен · проверь длину шаблона."
+            return False, "Автоответ пропущен · проверь длину шаблона."
         if self.generation != generation or not cfg.get("chat") or not cfg.get("faq"):
-            return ""
+            return False, ""
         # Reserve the message ID before the network write. A failed Telegram
         # notification or a crash cannot trigger the same buyer reply again.
         self.state(f"autoreplied:{node}", mid)
         self.state(key, now)
         self.state(f"faq:{node}", now)
         try:
-            web.send(node, reply)
+            receipt = web.send(node, reply)
         except Exception:
-            return "🟡 Отправка автоответа не подтверждена. Проверь чат."
-        return "🤖 Отправлено · " + reply[:420]
+            return False, "🟡 Отправка автоответа не подтверждена. Проверь чат."
+        if trigger == CALL and type(receipt) is int:
+            with self.stock.connect() as db:
+                db.execute(
+                    "UPDATE shop_reminders SET ack=? WHERE node=? AND mid=?",
+                    (receipt, node, mid),
+                )
+        return True, "🤖 Отправлено · " + reply[:420]
+
+    def remind(self, now, web):
+        if not (
+            self.cfg.get("reminder") and self.cfg.get("faq") and self.cfg.get("chat")
+        ):
+            return
+        with self.stock.connect() as db:
+            pending = db.execute(
+                "SELECT node,peer,mid,ack FROM shop_reminders WHERE due<=? ORDER BY due LIMIT 5",
+                (now,),
+            ).fetchall()
+        for node, peer, mid, ack in pending:
+            if not menu_active(self.cfg, node):
+                continue
+            try:
+                actual, history = web.history(node)
+                if actual != peer:
+                    with self.stock.connect() as db:
+                        db.execute(
+                            "DELETE FROM shop_reminders WHERE node=? AND mid=?",
+                            (node, mid),
+                        )
+                    continue
+                answered = any(
+                    int(m["author"]) == self.cfg["seller"]
+                    and int(m["id"]) > mid
+                    and int(m["id"]) != ack
+                    for m in history
+                )
+                with self.stock.connect() as db:
+                    if not db.execute(
+                        "SELECT 1 FROM shop_reminders WHERE node=? AND mid=?",
+                        (node, mid),
+                    ).fetchone():
+                        continue
+                if not answered:
+                    self.notify(
+                        f"⏰ {self.chat_label(node)} · проверь вызов, ответа продавца пока не видно.",
+                        {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": "Открыть чат",
+                                        "url": f"https://funpay.com/chat/?node={node}",
+                                    },
+                                    {
+                                        "text": "Ответить",
+                                        "callback_data": f"ui:reply:{node}",
+                                    },
+                                ]
+                            ]
+                        },
+                    )
+                with self.stock.connect() as db:
+                    db.execute(
+                        "DELETE FROM shop_reminders WHERE node=? AND mid=?", (node, mid)
+                    )
+            except Exception:
+                with self.stock.connect() as db:
+                    db.execute(
+                        "UPDATE shop_reminders SET due=? WHERE node=? AND mid=?",
+                        (now + 60, node, mid),
+                    )
 
     def chats(self, now, web=None):
         from bot.shop_api import message_body
@@ -498,7 +597,7 @@ class Shop:
                         for m in messages[:-1]
                     )
                     rule = (
-                        buyer_rule(cfg, node, body, first)
+                        buyer_rule(cfg, node, body, first, now)
                         if cfg.get("faq") and body and not media
                         else None
                     )
@@ -510,11 +609,17 @@ class Shop:
                             "🔔 Вызов продавца · 15 мин без автоответов\n" + details
                         )
                         self.state(f"operator:{node}", now + 900)
+                        if cfg.get("reminder"):
+                            with self.stock.connect() as db:
+                                db.execute(
+                                    "INSERT OR IGNORE INTO shop_reminders VALUES(?,?,?,?,0)",
+                                    (node, peer, mid, now + 60 * cfg["reminder"]),
+                                )
                     elif handover:
                         details = "💬 Диалог с продавцом\n" + details
-                    result = ""
+                    handled, result = False, ""
                     if msg is messages[-1] and body and not media and not handover:
-                        result = self.auto_reply(
+                        handled, result = self.auto_reply(
                             web,
                             node,
                             peer,
@@ -526,22 +631,38 @@ class Shop:
                             mid,
                             generation,
                         )
-                        if result:
-                            details = details[:3400] + "\n\n" + result
-                    quiet = (
-                        active and cfg.get("buyer_menu") == -1 and cfg.get("calls_only")
-                    )
+                    mode = alert_mode(cfg) if cfg.get("faq") else "all"
+                    if mode == "calls" and not active:
+                        mode = "smart"
+                    failed = bool(result) and not handled
+                    important = calling or handover or failed
+                    # A greeting alone does not solve a real first question.
                     if (
-                        not quiet
-                        or calling
-                        or handover
-                        or result.startswith(("🟡", "Автоответ пропущен · проверь"))
+                        active
+                        and cfg.get("buyer_menu") == -1
+                        and isinstance(rule, MenuRule)
+                        and rule.trigger == "menu:welcome"
+                        and body.casefold().strip(" .!?")
+                        not in (
+                            "привет",
+                            "здравствуйте",
+                            "добрый день",
+                            "добрый вечер",
+                            "ку",
+                            "hello",
+                            "hi",
+                        )
                     ):
+                        handled = False
+                    if mode == "all" or important or (mode == "smart" and not handled):
+                        if result and (failed or mode == "all"):
+                            details = details[:3400] + "\n\n" + result
                         self.notify(details, markup)
                     self.state(key, mid)
                 self.failed_nodes.pop(node, None)
             except Exception:
                 self.failed_nodes[node] = name
+        self.remind(now, web)
         if self.failed_nodes:
             raise ValueError("Some chats unavailable")
         self.last_chat_poll = now
@@ -657,6 +778,8 @@ class Shop:
                     f"⚠️ {label} · Не удалось проверить чат. Проверь переписку перед повтором."
                 )
                 return
+            with self.stock.connect() as db:
+                db.execute("DELETE FROM shop_reminders WHERE node=?", (node,))
             self.notify(f"✅ Ответ отправлен · {label}")
         elif parts[0] == "/verify":
             self.notify(self.delivery(*parts[1:]))
