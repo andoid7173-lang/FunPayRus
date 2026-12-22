@@ -63,7 +63,7 @@ def card(node, peer, name, text, sales):
     rows = [
         [
             {"text": "💬 Открыть чат", "url": f"https://funpay.com/chat/?node={node}"},
-            {"text": "👤 Профиль", "url": f"https://funpay.com/users/{peer}/"},
+            {"text": "✍️ Ответить", "callback_data": f"ui:reply:{node}"},
         ]
     ]
     matches = [
@@ -103,15 +103,5 @@ def card(node, peer, name, text, sales):
         if uid is None:
             lines.append("Совпадение по нику")
         rows.append([order_button(order.order_id)])
-    if not paid or len(paid) > 3:
-        rows.append(
-            [{"text": "📦 Все продажи", "url": "https://funpay.com/orders/trade"}]
-        )
-    rows.append(
-        [
-            {"text": "✍️ Ответить", "callback_data": f"ui:reply:{node}"},
-            {"text": "🏠 Меню", "callback_data": "m:home"},
-        ]
-    )
     lines.extend(["", "Сообщение покупателя", "│ " + clean(text, 2300)])
     return "\n".join(lines), {"inline_keyboard": rows}
