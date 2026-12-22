@@ -10,6 +10,7 @@ from pathlib import Path
 
 from bot.stock import StockStore
 from bot.inbox import card, sales_page
+from bot.replies import match_rule, render
 from bot.order_audit import AuditStore
 
 HELP = (
@@ -48,8 +49,17 @@ def validate(cfg):
             raise ValueError()
     if not isinstance(cfg.get("answers", {}), dict):
         raise ValueError()
+    delay = cfg.get("faq_delay", 300)
+    muted = cfg.get("faq_disabled", [])
+    if (
+        type(delay) is not int
+        or not 10 <= delay <= 86400
+        or not isinstance(muted, list)
+        or not all(isinstance(k, str) for k in muted)
+    ):
+        raise ValueError()
     for q, a in cfg.get("answers", {}).items():
-        if not q.strip() or not isinstance(a, str) or not 1 <= len(a.strip()) <= 500:
+        if not q.strip() or not isinstance(a, str) or not 1 <= len(a.strip()) <= 1500:
             raise ValueError()
     lots = set()
     for sku, p in cfg["products"].items():
@@ -133,7 +143,17 @@ class Shop:
         cfg = {
             k: v
             for k, v in candidate.items()
-            if k in (*FLAGS, "seller", "sections", "products", "interval", "answers")
+            if k
+            in (
+                *FLAGS,
+                "seller",
+                "sections",
+                "products",
+                "interval",
+                "answers",
+                "faq_disabled",
+                "faq_delay",
+            )
         }
         validate(cfg)
         if cfg.get("raise") and not cfg.get("sections", cfg["products"]):
@@ -347,14 +367,57 @@ class Shop:
                 lines.append(sku + " · нет совпадений")
         return "\n".join(lines)[:3800] or "Нет товаров."
 
+    def auto_reply(
+        self, web, node, peer, name, text, snapshot, first, now, mid, generation
+    ):
+        cfg = self.cfg
+        if not (cfg.get("chat") and cfg.get("faq") and text):
+            return ""
+        rule = match_rule(cfg, text, first)
+        if not rule:
+            return ""
+        trigger, template = rule
+        key = f"rule:{node}:{trigger}"
+        last = self.state(key)
+        global_last = self.state(f"faq:{node}")
+        if self.state(f"autoreplied:{node}") >= mid:
+            return "Автоответ уже обработан."
+        if (last and now - last < cfg.get("faq_delay", 300)) or (
+            global_last and now - global_last < 10
+        ):
+            return "Автоответ пропущен · пауза между ответами."
+        try:
+            reply = render(
+                template,
+                name=name,
+                peer=peer,
+                node=node,
+                seller=getattr(web, "username", ""),
+                message=text,
+                sales=snapshot,
+                now=now,
+                web=web,
+            )
+        except ValueError:
+            return "Автоответ пропущен · проверь длину шаблона."
+        if self.generation != generation or not cfg.get("chat") or not cfg.get("faq"):
+            return ""
+        # Reserve the message ID before the network write. A failed Telegram
+        # notification or a crash cannot trigger the same buyer reply again.
+        self.state(f"autoreplied:{node}", mid)
+        self.state(key, now)
+        self.state(f"faq:{node}", now)
+        try:
+            web.send(node, reply)
+        except Exception:
+            return "🟡 Отправка автоответа не подтверждена. Проверь чат."
+        return "🤖 Отправлено · " + reply[:420]
+
     def chats(self, now, web=None):
-        from bot.shop_api import html
+        from bot.shop_api import message_body
 
         generation = self.generation
         web = web or self.web
-        answers = {
-            k.casefold().strip(): v for k, v in self.cfg.get("answers", {}).items()
-        }
         nodes = dict(web.chats())
         nodes.update(self.failed_nodes)
         snapshot = False
@@ -368,15 +431,33 @@ class Shop:
                 if self.state(f"peer:{node}") not in (0, peer):
                     raise ValueError("Peer changed")
                 self.state(f"peer:{node}", peer)
-                for msg in (messages if last else messages[-1:]):
+                initial = not last
+                if not last and messages:
+                    last = max(0, int(messages[-1]["id"]) - 1)
+                    if last:
+                        self.state(key, last)
+                for msg in messages:
                     mid = int(msg["id"])
                     if mid <= last:
                         continue
                     if int(msg["author"]) != peer:
                         self.state(key, mid)
                         continue
-                    body = html(msg["html"]).select_one(".message-text")
-                    text = body.get_text() if body else "[вложение]"
+                    body, media = message_body(msg)
+                    text = body or (
+                        "📎 Вложение"
+                        if media
+                        else "⚠️ Не удалось прочитать текст. Открой чат на FunPay."
+                    )
+                    if not body and not media and msg is messages[-1]:
+                        previews = getattr(web, "previews", {})
+                        excerpt = (
+                            previews.get(node) if isinstance(previews, dict) else None
+                        )
+                        if excerpt:
+                            text = "Из списка чатов · " + excerpt
+                    if body and media:
+                        text += "\n📎 Есть вложение"
                     if snapshot is False:
                         try:
                             snapshot = sales_page(web)
@@ -389,27 +470,34 @@ class Shop:
                             "INSERT OR REPLACE INTO shop_chats VALUES(?,?,?,?)",
                             (node, peer, name[:70], now),
                         )
-                    self.notify(*card(node, peer, name, text, snapshot))
+                    details, markup = card(node, peer, name, text, snapshot)
+                    if msg is messages[-1] and body and not media:
+                        first = initial and not any(
+                            int(m["author"]) > 0 for m in messages[:-1]
+                        )
+                        result = self.auto_reply(
+                            web,
+                            node,
+                            peer,
+                            name,
+                            body,
+                            snapshot,
+                            first,
+                            now,
+                            mid,
+                            generation,
+                        )
+                        if result:
+                            details = details[:3400] + "\n\n" + result
+                    self.notify(details, markup)
                     self.state(key, mid)
-                    reply = answers.get(text.strip().casefold())
-                    if (
-                        generation == self.generation
-                        and self.cfg.get("chat")
-                        and self.cfg.get("faq")
-                        and body
-                        and reply
-                        and msg is messages[-1]
-                        and now - self.state(f"faq:{node}") >= 300
-                    ):
-                        self.state(f"faq:{node}", now)
-                        web.send(node, reply)
                 self.failed_nodes.pop(node, None)
             except Exception:
                 self.failed_nodes[node] = name
         if self.failed_nodes:
             raise ValueError("Some chats unavailable")
         self.last_chat_poll = now
-        self.chat_delay = 8
+        self.chat_delay = 5 if self.cfg.get("faq") else 8
 
     def scheduled(self, now):
         generation = self.generation
