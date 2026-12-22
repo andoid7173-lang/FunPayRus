@@ -304,21 +304,32 @@ class Web:
                 "csrf_token": self.token,
             },
         )
-        if result.get("error"):
-            # Never shorten the configured interval on an unknown cooldown.
-            msg = str(result.get("msg", ""))
-            delays = re.findall(r"(\d+)\s*(час|мин|сек)", msg)
-            require(delays)
-            return (
-                sum(
-                    int(n) * {"час": 3600, "мин": 60, "сек": 1}[unit]
-                    for n, unit in delays
-                )
-                + 60
+        require(isinstance(result, dict))
+        msg = html(str(result.get("msg") or "")).get_text(" ", strip=True).casefold()
+        if result.get("error") or re.search(
+            r"подождите|через|please wait|зачекайте", msg
+        ):
+            # An ambiguous response must never produce a short retry.
+            require(not re.search(r"\d[.,]\d|\d+\s*(?:дн|день|сут|day)", msg))
+            units = (
+                (3600, r"час(?:а|ов)?|годин(?:а|и|у)?|hours?|hrs?"),
+                (60, r"мин(?:ут(?:а|у|ы)?)?|хвилин(?:а|и|у)?|min(?:utes?|s)?"),
+                (1, r"сек(?:унд(?:а|у|ы|и)?)?|sec(?:onds?|s)?"),
             )
+            total = 0
+            for scale, pattern in units:
+                parts = re.findall(r"(?<![\d.,])(\d+)\s*(?:" + pattern + r")\b", msg)
+                require(len(parts) <= 1)
+                if parts:
+                    total += int(parts[0]) * scale
+            require(0 < total <= 7 * 86400)
+            return total + 60
+        require(not result.get("modal") and not result.get("html"))
         require(
-            isinstance(result, dict)
-            and ("error" in result or result.get("success") or result.get("msg"))
+            result.get("success")
+            or result.get("error") is False
+            or result.get("error") == 0
+            or re.search(r"подняты|подняли|поднято|successfully raised", msg)
         )
         return 0
 

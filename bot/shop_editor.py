@@ -6,7 +6,7 @@ import secrets
 import time
 
 from bot.commands import btn
-from bot.shop import validate, money
+from bot.shop import validate, money, next_lift_text
 from bot.replies import (
     ALERTS,
     COMMANDS,
@@ -165,11 +165,16 @@ class Editor:
         now = int(time.time())
         lines = [
             "📈 Автоподнятие · " + ("включено" if cfg.get("raise") else "выключено"),
-            f"Интервал {cfg['interval']//60} мин. · разделов {len(cfg['sections'])}",
+            (
+                "После КД FunPay"
+                if cfg.get("after_cooldown")
+                else f"Интервал {cfg['interval']//60} мин."
+            )
+            + f" · разделов {len(cfg['sections'])}",
         ]
         for p in cfg["sections"][:20]:
             due = self.shop.state(f"raise:{p['game']}:{p['node']}")
-            wait = f"через {(due-now+59)//60} мин." if due > now else "готов"
+            wait = next_lift_text(due) if due > now else "готов"
             lines.append(f"• {p.get('name') or 'Раздел'} №{p['node']} · {wait}")
         rows = [
             [button("🔎 Найти мои разделы", "scan")],
@@ -349,10 +354,18 @@ class Editor:
             )
         if action == "raise":
             return self.lifting(cfg)
+        if action == "cooldown":
+            cfg["after_cooldown"] = True
+            return self.suggest(
+                cfg,
+                "Поднимать после КД FunPay? Первая проверка после успеха — через час, затем по оценке для раздела. При ответе с КД ждём указанное время плюс минуту. Текущая пауза сохранится.",
+                "raise",
+            )
         if action == "interval":
             return screen(
-                "Интервал между попытками. Минимум 60 минут. Уже назначенные паузы сохраняются.",
+                "Выбери режим. Фиксированный интервал отключает режим после КД. Уже назначенные паузы сохраняются.",
                 [
+                    [button("⚡ После КД FunPay", "cooldown")],
                     [button(f"{n} ч", f"time:{n*60}") for n in (1, 2, 3, 6)],
                     [button("Свой интервал", "minutes")],
                 ],
@@ -1036,6 +1049,7 @@ class Editor:
                 m = number(text)
                 if not 60 <= m <= 10080:
                     raise ValueError()
+                cfg["after_cooldown"] = False
                 cfg["interval"] = m * 60
                 return self.suggest(
                     cfg,

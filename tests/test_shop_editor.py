@@ -180,3 +180,46 @@ class OwnerSettings(unittest.TestCase):
             self.confirm(self.click("account"))
         self.assertEqual(self.shop.cfg["seller"], 321)
         self.assertEqual(self.shop.products, {})
+
+    def test_cooldown_schedule(self):
+        self.click("manual")
+        self.confirm(self.send("456 789"))
+        self.confirm(self.click("time:180"))
+        self.confirm(self.click("toggle:raise"))
+        self.assertIn("После КД", str(self.click("interval")))
+        self.assertIn("🔒", self.click("cooldown", 20)[0])
+        self.assertIn("После КД", self.confirm(self.click("cooldown"))[0])
+        shop = self.shop
+        shop.web = Mock()
+        shop.web.raise_lot.side_effect = [0, 3660]
+        shop.scheduled(100)
+        self.assertEqual(shop.state("raise:456:789"), 3700)
+        shop.scheduled(3700)
+        self.assertEqual(shop.state("raise:456:789"), 7360)
+        self.assertIn("МСК", shop.notify.call_args.args[0])
+        restored = Shop(self.store, 10, Mock(), {})
+        restored.web = Mock()
+        restored.web.raise_lot.return_value = 0
+        restored.scheduled(7359)
+        restored.web.raise_lot.assert_not_called()
+        restored.scheduled(7360)
+        self.assertEqual(restored.state("raise:456:789"), 14620)
+        self.confirm(self.click("time:180"))
+        self.assertFalse(shop.cfg["after_cooldown"])
+        self.assertEqual(shop.state("raise:456:789"), 14620)
+
+    def test_independent_lift_timers_and_timeout(self):
+        self.cfg.update(
+            after_cooldown=True,
+            interval=10800,
+            sections=[dict(game=1, node=2), dict(game=1, node=3)],
+            **{"raise": True}
+        )
+        self.shop.web = Mock()
+        self.shop.web.raise_lot.side_effect = [1260, TimeoutError(), 0]
+        self.shop.scheduled(1000)
+        self.assertEqual(self.shop.state("raise:1:2"), 2260)
+        self.assertEqual(self.shop.state("raise:1:3"), 11800)
+        self.shop.scheduled(2260)
+        self.assertEqual(self.shop.state("raise:1:2"), 5860)
+        self.assertEqual(self.shop.web.raise_lot.call_count, 3)

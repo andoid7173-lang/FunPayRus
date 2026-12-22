@@ -1,5 +1,6 @@
 """Owner-only shop worker. All remote writes are opt-in."""
 
+from datetime import datetime
 import json
 import os
 import queue
@@ -12,6 +13,7 @@ from pathlib import Path
 from bot.stock import StockStore
 from bot.inbox import card, sales_page
 from bot.replies import (
+    MOSCOW,
     alert_mode,
     validate_options,
     CALL,
@@ -31,6 +33,10 @@ HELP = (
     "/expense ID сумма — расход\n/reverse ID — удалить запись"
 )
 FLAGS = ("chat", "faq", "delivery", "raise", "stock", "prices")
+
+
+def next_lift_text(due):
+    return datetime.fromtimestamp(due, MOSCOW).strftime("%d.%m в %H:%M:%S МСК")
 
 
 def money(value):
@@ -98,6 +104,8 @@ def validate(cfg):
             raise ValueError()
         money(p["cost"])
         money(p["fee"])
+    if type(cfg.get("after_cooldown", False)) is not bool:
+        raise ValueError()
     if type(cfg.get("interval", 3600)) is not int or cfg.get("interval", 3600) < 3600:
         raise ValueError()
 
@@ -180,6 +188,7 @@ class Shop:
                 "sections",
                 "products",
                 "interval",
+                "after_cooldown",
                 "answers",
                 "faq_disabled",
                 "faq_delay",
@@ -678,6 +687,7 @@ class Shop:
         self.chat_delay = 5 if self.cfg.get("faq") else 8
 
     def scheduled(self, now):
+        cycle_start = time.monotonic()
         generation = self.generation
         for sku, p in self.products.items():
             if self.generation != generation:
@@ -700,23 +710,53 @@ class Shop:
 
                     self.attempt("Склад " + sku, check)
         for p in self.sections().values():
-            if self.generation != generation:
+            if self.generation != generation or not self.cfg.get("raise"):
                 return
-            if self.cfg.get("raise"):
-                key = f"raise:{p['game']}:{p['node']}"
-                if now >= self.state(key):
-                    interval = self.cfg.get("interval", 3600)
-                    self.state(key, now + interval)
+            key = f"raise:{p['game']}:{p['node']}"
+            current = now + int(time.monotonic() - cycle_start)
+            if current < self.state(key):
+                continue
+            self.attempt(
+                "Поднятие раздела " + str(p["node"]),
+                lambda: self.lift_section(p, key, current, generation),
+            )
 
-                    def lift():
-                        wait = self.web.raise_lot(p)
-                        self.state(key, now + max(interval, wait))
-                        self.notify(
-                            f'Раздел {p["node"]}: '
-                            + ("ожидание площадки" if wait else "поднят")
-                        )
-
-                    self.attempt("Поднятие раздела " + str(p["node"]), lift)
+    def lift_section(self, p, key, now, generation):
+        cfg = self.cfg
+        auto = cfg.get("after_cooldown", False)
+        interval = cfg.get("interval", 3600)
+        scope = f"{cfg['seller']}:{key}"
+        estimate = "estimate:" + scope
+        last = "success:" + scope
+        learned = self.state(estimate)
+        # Reserve a conservative retry even on a timeout or interrupted write.
+        self.state(key, now + max(interval, learned if auto else 0))
+        if self.generation != generation or not cfg.get("raise"):
+            return
+        started = time.monotonic()
+        wait = self.web.raise_lot(p)
+        finished = now + int(time.monotonic() - started)
+        if wait:
+            delay = wait if auto else max(interval, wait)
+            # Learn from a single early attempt following a confirmed raise.
+            # Do not keep extending the estimate on repeated refusals.
+            success = self.state(last)
+            if auto and success and 0 < finished - success <= max(3600, learned) + 180:
+                period = finished - success + wait
+                if 3600 <= period <= 86400:
+                    self.state(estimate, period)
+            self.state(last, 0)
+            outcome = f"⏳ КД FunPay · ожидание с запасом {(wait+59)//60} мин."
+        else:
+            delay = (learned or 3600) if auto else interval
+            self.state(last, finished if auto else 0)
+            outcome = "✅ Поднят"
+        due = finished + delay
+        self.state(key, due)
+        name = p.get("name") or "Раздел"
+        self.notify(
+            f"{name} №{p['node']}\n{outcome}\nСледующая попытка · {next_lift_text(due)}"
+        )
 
     def attempt(self, label, action, urgent=False):
         try:

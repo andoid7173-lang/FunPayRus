@@ -182,3 +182,27 @@ class ShopTests(unittest.TestCase):
             )
         )
         self.assertEqual(list(web.prices(self.shop.products["GAMEKEY"])), ["500"])
+
+    @unittest.skipUnless(Web, "Optional adapter")
+    def test_lift_response_formats(self):
+        web = Web.__new__(Web)
+        web.token = "test"
+        p = self.shop.products["GAMEKEY"]
+        for msg, seconds in [
+            ("Подождите <b>20 минут</b>", 1260),
+            ("Please wait 1 hour 2 minutes 3 seconds", 3783),
+            ("Подождите 25 секунд", 85),
+        ]:
+            web.request = Mock(return_value={"error": True, "msg": msg})
+            self.assertEqual(web.raise_lot(p), seconds)
+        for response in [
+            {"error": True, "msg": "Подождите"},
+            {"msg": "непонятный ответ"},
+            {"error": True, "msg": "1 день 2 часа"},
+            {"error": False, "html": "<form>"},
+        ]:
+            web.request = Mock(return_value=response)
+            with self.assertRaises(ValueError):
+                web.raise_lot(p)
+        web.request = Mock(return_value={"error": False})
+        self.assertEqual(web.raise_lot(p), 0)
