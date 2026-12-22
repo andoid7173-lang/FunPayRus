@@ -1,6 +1,7 @@
 """Private Telegram input flows. Drafts expire and never survive restarts."""
 
 import secrets
+from bot.shop_editor import Editor
 import time
 from bot.commands import allowed, btn, keyboard, menu, reply_for, keyboard_for_command
 from bot.orders import order_button, describe_order
@@ -41,6 +42,7 @@ class Panel:
         )
         self.plugins, self.started = plugins, started
         self.pending = {}
+        self.editor = Editor(self)
 
     def execute(self, uid, command):
         msg = {
@@ -130,6 +132,8 @@ class Panel:
                 keyboard(),
             )
         self.pending.pop(uid)
+        if key == "settings" and uid == self.owner:
+            return self.editor.input(prefix, text)
         if key == "lookup":
             return self.order(text.lstrip("#"))
         if key == "find":
@@ -240,6 +244,8 @@ class Panel:
                 return "Подтверждение устарело.", menu(role)
             self.pending.pop(uid)
             cmd = state[2]
+            if cmd.startswith("settings ") and uid == self.owner:
+                return self.editor.commit(cmd.split()[1])
             if cmd == "chat-enable":
                 return self.chats(self.shop.toggle_chat(True))
             if cmd.startswith("module "):
@@ -248,6 +254,10 @@ class Panel:
                 return self.callback({**query, "data": "ui:auto"})
             return self.execute(uid, cmd)
         self.pending.pop(uid, None)
+        if action == "cfg":
+            if uid != self.owner:
+                return "🔒 Только владелец.", menu(role)
+            return self.editor.open(arg)
         if action in PROMPTS:
             return self.prompt(uid, action, *PROMPTS[action])
         if action == "order":
@@ -273,7 +283,7 @@ class Panel:
             if not self.shop:
                 return "Магазин недоступен.", keyboard()
             if action == "deliver" and not self.shop.cfg.get("delivery"):
-                return "Выдача выключена на VPS.", keyboard()
+                return "Выдача выключена. Открой «Автоматизация → Модули».", keyboard()
             prefix = ("/verify " if action == "deliver" else "/stock reserve ") + arg
             skus = [
                 k
@@ -302,51 +312,14 @@ class Panel:
                 [btn("Удалить запись", "ui:reverse"), btn("📈 Сводка", "m:stats")],
             )
         if action in ("auto", "pause", "resume"):
-            labels = {
-                "faq": "Автоответчик",
-                "delivery": "Выдача после проверки",
-                "raise": "Поднятие",
-                "prices": "Анализ цен",
-                "stock": "Контроль лотов",
-            }
-            if arg in labels and arg in self.shop.available:
+            if arg in self.shop.available:
                 if action == "pause":
                     self.shop.set_module(arg, False)
-                if action == "resume":
+                elif action == "resume":
                     return self.confirm(
-                        uid,
-                        "Возобновить модуль «" + labels[arg] + "» с настройками VPS?",
-                        "module " + arg,
+                        uid, "Возобновить модуль " + arg + "?", "module " + arg
                     )
-            lines = ["⚡ Автоматизация · настройки VPS"]
-            rows = []
-            for flag, label in labels.items():
-                enabled = self.shop.cfg.get(flag) and (
-                    flag != "faq" or self.shop.cfg.get("chat")
-                )
-                if flag in self.shop.available:
-                    active = self.shop.cfg.get(flag)
-                    rows.append(
-                        [
-                            btn(
-                                ("⏸ Пауза · " if active else "▶️ Включить · ") + label,
-                                ("ui:pause:" if active else "ui:resume:") + flag,
-                            )
-                        ]
-                    )
-                if not enabled:
-                    lines.append(
-                        "⚪ "
-                        + label
-                        + (
-                            " · не настроено"
-                            if flag not in self.shop.available
-                            else " · неактивно"
-                        )
-                    )
-            if self.shop.cfg.get("prices"):
-                rows.append([btn("💰 Сравнить цены", "ui:prices")])
-            return "\n".join(lines), keyboard(*rows)
+            return self.editor.home()
         if action == "prices":
             return self.execute(uid, "/prices")
         if action == "chats":
