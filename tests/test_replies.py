@@ -453,3 +453,134 @@ class Rules(unittest.TestCase):
         self.assertIn("18:00–02:00", seller_status(self.shop.cfg))
         self.confirm(self.click("clearwork"))
         self.assertNotIn("18:00", menu_text(self.shop.cfg, "welcome"))
+
+    def test_short_schedule_and_modes(self):
+        from bot.replies import seller_status, is_night, buyer_rule
+
+        for hours, closing in (("15–24", 0), ("15-00", 0), ("15-12", 720)):
+            self.click("work")
+            self.confirm(self.send(hours))
+            self.assertEqual(self.shop.cfg["work_hours"], [900, closing])
+            self.assertFalse(is_night(self.shop.cfg, 12 * 3600))
+            self.assertTrue(is_night(self.shop.cfg, ((closing - 180) % 1440) * 60))
+        self.click("work")
+        for value in ("0–24", "15–24:01", "24–12"):
+            self.assertIn("разное", self.send(value)[0])
+        self.confirm(self.click("audience:-1"))
+        self.confirm(self.click("busy:30"))
+        cfg = Shop(self.store, 10, Mock(), {}).cfg
+        until = cfg["busy_until"]
+        self.assertIn("Занят до", buyer_rule(cfg, 33, "!график", False, until - 1)[1])
+        self.assertEqual(
+            seller_status(cfg, until), seller_status(dict(cfg, busy_until=0), until)
+        )
+        self.confirm(self.click("presence_set:vacation"))
+        self.assertIn("отпуске", buyer_rule(self.shop.cfg, 33, "Hello", True)[1])
+        self.shop.sections = Mock()
+        self.shop.scheduled(100)
+        self.shop.sections.assert_not_called()
+        self.confirm(self.click("presence_set:auto"))
+        self.assertIn("15:00–12:00", seller_status(self.shop.cfg))
+
+    def topics(self):
+        from bot.dialogs import Dialogs
+
+        self.shop.can_connect = True
+        api = Mock()
+        self.shop.dialogs = Dialogs(self.shop, api, 99)
+        self.shop.state("peer:33", 20)
+        api.call.side_effect = [
+            {},
+            True,
+            {"message_thread_id": 80},
+            {"message_thread_id": 81},
+        ]
+        self.confirm(self.click("ui:topics"))
+        self.assertTrue(self.shop.dialogs.enabled)
+        self.assertEqual(api.call.call_args_list[1].args[0], "setMySettings")
+        return api
+
+    def test_topic_restart_and_fallback(self):
+        from bot.dialogs import Dialogs
+        from bot.telegram_api import TelegramError
+
+        api = self.topics()
+        self.shop.chat_notice(33, "hello")
+        api.send.assert_called_once_with(10, "hello", None, thread=80)
+        dialogs = Dialogs(self.shop, api, 99)
+        self.assertEqual(dialogs.topic(33), 80)
+        self.assertEqual(dialogs.node_for(80), 33)
+        self.assertIsNone(Dialogs(self.shop, api, 100).node_for(80))
+        api.send.side_effect = TelegramError("Telegram API HTTP 400")
+        dialogs.send(33, "buyer", None)
+        self.assertIn("buyer", self.shop.notify.call_args.args[0])
+        self.assertEqual(dialogs.topic(33), 81)
+        self.shop.state("peer:33", 44)
+        self.assertIsNone(dialogs.node_for(81))
+        self.confirm(self.click("ui:topics"))
+        self.assertFalse(dialogs.enabled)
+
+    def test_isolated_drafts(self):
+        self.topics()
+        self.shop.state("peer:34", 21)
+        self.shop.dialogs.topic(33)
+        self.shop.dialogs.topic(34)
+
+        def msg(thread):
+            return {
+                "from": {"id": 10},
+                "chat": {"id": 10, "type": "private"},
+                "message_thread_id": thread,
+                "text": "Hi",
+            }
+
+        def approve(thread, token):
+            return self.panel.callback(
+                {"from": {"id": 10}, "message": msg(thread), "data": token}
+            )
+
+        tokens = [
+            self.panel.message(msg(t))[1]["inline_keyboard"][0][0]["callback_data"]
+            for t in (80, 81)
+        ]
+        self.assertIn("устарело", approve(81, tokens[0])[0])
+        self.assertTrue(self.shop.jobs.empty())
+        approve(80, tokens[0])
+        self.assertEqual(self.shop.jobs.get_nowait()[1], "/answer 33 Hi")
+        self.shop.state("peer:34", 88)
+        approve(81, tokens[1])
+        self.assertTrue(self.shop.jobs.empty())
+
+    @unittest.skipUnless(Web, "adapter")
+    def test_private_history(self):
+        from unittest.mock import patch
+
+        api = self.topics()
+        messages = [
+            {"author": 20 if i % 2 else 100, "text": f"Question {i}!"}
+            for i in range(32)
+        ]
+        with patch("bot.shop_api.Web") as web:
+            web.return_value.history.return_value = (20, messages)
+            self.click("ui:history:33")
+            page = api.send.call_args.args[1]
+            self.assertIn("Покупатель\n│ Question 31!", page)
+            self.assertLess(
+                page.index("Вы\n│ Question 30!"), page.index("Question 31!")
+            )
+            self.assertNotIn("Question 21!", page)
+            self.confirm(self.click("ui:topics"))
+            page = self.click("ui:pagechat:33:2")[0]
+            self.assertIn("Question 2!", page)
+            self.assertNotIn("Question 1!", page)
+            web.return_value.history.return_value = (22, messages)
+            self.assertIn("Не удалось", self.click("ui:history:33")[0])
+            self.assertIsNone(
+                self.panel.callback(
+                    {
+                        "from": {"id": 10},
+                        "message": {"chat": {"id": -5, "type": "group"}},
+                        "data": "ui:history:33",
+                    }
+                )
+            )

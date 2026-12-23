@@ -562,7 +562,7 @@ class Editor:
         if action == "work":
             return self.ask(
                 "work",
-                "Введи ежедневные часы работы по Москве. Например 10:30–22:00 или 18:00–02:00. Вне этого времени действует ночное приветствие.",
+                "Введи ежедневные часы работы по Москве. 15–24 до полуночи, 15–12 до полудня следующего дня. Можно с минутами, например 15:30–23:00. Вне этого времени действует ночное приветствие.",
             )
         if action == "clearwork":
             cfg.pop("work_hours", None)
@@ -574,7 +574,11 @@ class Editor:
         if action == "presence":
             rows = [
                 [button(STATES_SELLER[x], "presence_set:" + x) for x in pair]
-                for pair in (("online", "away"), ("sleep", "unset"))
+                for pair in (
+                    ("online", "away"),
+                    ("sleep", "vacation"),
+                    ("auto", "unset"),
+                )
             ]
             rows.append(
                 [
@@ -583,19 +587,34 @@ class Editor:
                 ]
             )
             rows.insert(0, [button("🕐 Часы работы", "work")])
+            rows.insert(
+                1,
+                [button("Занят · " + str(n) + " м", f"busy:{n}") for n in (15, 30, 60)],
+            )
+            if cfg.get("busy_until", 0) > time.time():
+                rows.insert(0, [button("Завершить паузу", "busy:0")])
             if cfg.get("work_hours"):
                 rows.append([button("Убрать часы работы", "clearwork")])
             return screen(
                 "Статус в ответах бота · "
                 + seller_status(cfg)
-                + "\nРучной статус отменяет автопереключение. Часы работы остаются видны. Статус профиля FunPay не меняется.",
+                + "\nПосле таймера вернётся прежний режим. Отпуск приостанавливает только автоподнятие. Для показа статуса нужны чаты, автоответы и меню покупателя. Профиль FunPay не меняется.",
                 rows,
                 "buyer",
             )
+        if action == "busy" and arg in ("0", "15", "30", "60"):
+            if arg == "0":
+                cfg.pop("busy_until", None)
+            else:
+                cfg["busy_until"] = int(time.time()) + 60 * int(arg)
+            return self.suggest(
+                cfg, "Показывать в ответах бота? " + seller_status(cfg), "presence"
+            )
         if action == "presence_set" and arg in STATES_SELLER:
+            cfg.pop("busy_until", None)
             cfg["seller_status"] = arg
             return self.suggest(
-                cfg, "Показывать в ответах бота? " + seller_status(cfg), "buyer"
+                cfg, "Показывать в ответах бота? " + seller_status(cfg), "presence"
             )
         if action == "hours":
             return self.ask(
@@ -900,12 +919,14 @@ class Editor:
         try:
             if key == "work":
                 match = re.fullmatch(
-                    r"([01]?\d|2[0-3]):([0-5]\d)\s*[-–—]\s*([01]?\d|2[0-3]):([0-5]\d)",
+                    r"([01]?\d|2[0-3])(?::([0-5]\d))?\s*[-–—]\s*([01]?\d|2[0-4])(?::([0-5]\d))?",
                     text.strip(),
                 )
                 if match:
-                    h, m, h2, m2 = map(int, match.groups())
-                    if (h, m) != (h2, m2):
+                    h, m, h2, m2 = map(int, match.groups("0"))
+                    if (h2 < 24 or m2 == 0) and (h, m) != (h2 % 24, m2):
+                        h2 %= 24
+                        cfg.pop("busy_until", None)
                         cfg.update(
                             work_hours=[60 * h + m, 60 * h2 + m2], seller_status="auto"
                         )
@@ -925,6 +946,7 @@ class Editor:
                 if not m or max(map(int, m.groups())) > 23 or int(m[1]) == int(m[2]):
                     return self.ask(key, "Введи разные часы от 0 до 23, например 23-9.")
                 cfg.pop("work_hours", None)
+                cfg.pop("busy_until", None)
                 cfg.update(seller_status="auto", night_hours=list(map(int, m.groups())))
                 return self.suggest(
                     cfg,

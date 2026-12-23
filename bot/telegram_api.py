@@ -13,7 +13,7 @@ class TelegramAPI:
 
     def call(self, method, payload=None):
         # Only internal constant method names are intended; reject injection early.
-        if method not in {"getMe", "sendMessage", "editMessageText", "answerCallbackQuery", "getUpdates"}:
+        if method not in {"getMe", "createForumTopic", "setMySettings", "sendMessage", "editMessageText", "answerCallbackQuery", "getUpdates"}:
             raise TelegramError("Недопустимый метод Telegram API")
         url = "https://api.telegram.org/bot" + self._token + "/" + method
         req = request.Request(
@@ -36,10 +36,12 @@ class TelegramAPI:
             raise TelegramError("Telegram API отказал в выполнении запроса")
         return data.get("result")
 
-    def send(self, chat_id, message, reply_markup=None):
+    def send(self, chat_id, message, reply_markup=None, *, thread=None):
         data = {"chat_id": chat_id, "text": message[:4000]}
         if reply_markup:
             data["reply_markup"] = reply_markup
+        if thread:
+            data["message_thread_id"] = thread
         return self.call("sendMessage", data)
 
     def edit(self, chat_id, message_id, message, reply_markup=None):

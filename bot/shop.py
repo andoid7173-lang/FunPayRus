@@ -122,6 +122,7 @@ class Shop:
         self.cfg, self.orders, self.owner, self.notify = cfg, orders, owner, notify
         self.stock = StockStore(orders.filename)
         self.jobs = queue.Queue(30)
+        self.dialogs = None
         self.web = None
         self.refresh = 0
         self.operation_lock = threading.Lock()
@@ -202,6 +203,7 @@ class Shop:
                 "night_hours",
                 "work_hours",
                 "seller_status",
+                "busy_until",
                 "chat_alerts",
                 "reminder",
                 "order_reply",
@@ -258,6 +260,12 @@ class Shop:
             if enabled
             else "Чаты и автоответы приостановлены."
         )
+
+    def chat_notice(self, node, text, markup=None):
+        if self.dialogs:
+            self.dialogs.send(node, text, markup)
+        else:
+            self.notify(text, markup)
 
     def recent_chats(self):
         with self.stock.connect() as db:
@@ -520,7 +528,8 @@ class Shop:
                     ).fetchone():
                         continue
                 if not answered:
-                    self.notify(
+                    self.chat_notice(
+                        node,
                         f"⏰ {self.chat_label(node)} · проверь вызов, ответа продавца пока не видно.",
                         {
                             "inline_keyboard": [
@@ -675,7 +684,15 @@ class Shop:
                     if mode == "all" or important or (mode == "smart" and not handled):
                         if result and (failed or mode == "all"):
                             details = details[:3400] + "\n\n" + result
-                        self.notify(details, markup)
+                        markup["inline_keyboard"].append(
+                            [
+                                {
+                                    "text": "📖 История",
+                                    "callback_data": f"ui:history:{node}",
+                                }
+                            ]
+                        )
+                        self.chat_notice(node, details, markup)
                     self.state(key, mid)
                 self.failed_nodes.pop(node, None)
             except Exception:
@@ -709,6 +726,8 @@ class Shop:
                             )
 
                     self.attempt("Склад " + sku, check)
+        if self.cfg.get("seller_status") == "vacation":
+            return
         for p in self.sections().values():
             if self.generation != generation or not self.cfg.get("raise"):
                 return
@@ -845,7 +864,7 @@ class Shop:
             buttons["inline_keyboard"].insert(
                 0, [{"text": "✍️ Ответить", "callback_data": f"ui:reply:{node}"}]
             )
-        self.notify(f"✅ Сообщение отправлено · {label}", buttons)
+        self.chat_notice(node, f"✅ Сообщение отправлено · {label}", buttons)
 
     def execute(self, job):
         created, text = job[:2]
@@ -894,7 +913,15 @@ class Shop:
                 return
             with self.stock.connect() as db:
                 db.execute("DELETE FROM shop_reminders WHERE node=?", (node,))
-            self.notify(f"✅ Ответ отправлен · {label}")
+            self.chat_notice(
+                node,
+                f"✅ Ответ отправлен · {label}",
+                {
+                    "inline_keyboard": [
+                        [{"text": "📖 История", "callback_data": f"ui:history:{node}"}]
+                    ]
+                },
+            )
         elif parts[0] == "/verify":
             self.notify(self.delivery(*parts[1:]))
         else:
@@ -978,7 +1005,7 @@ class Shop:
                 )
 
 
-def start(orders, owner, api, stop):
+def start(orders, owner, api, stop, bot_id=None):
     def notify(text, buttons=None):
         api.send(owner, text, buttons)
 
@@ -992,6 +1019,10 @@ def start(orders, owner, api, stop):
         except (ValueError, KeyError, TypeError, OSError, AttributeError):
             cfg = {}
         shop = Shop(orders, owner, notify, cfg)
+        if bot_id:
+            from bot.dialogs import Dialogs
+
+            shop.dialogs = Dialogs(shop, api, bot_id)
         try:
             from bot.shop_api import Web
 

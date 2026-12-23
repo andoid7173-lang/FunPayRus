@@ -294,7 +294,8 @@ RESERVED = {
     "статус",
 }
 STATES_SELLER = {
-    "online": "🟢 Онлайн",
+    "online": "🟢 Работаю",
+    "vacation": "🏖 В отпуске",
     "away": "🟡 Отошёл",
     "sleep": "🌙 Сплю",
     "auto": "По расписанию",
@@ -316,6 +317,9 @@ def commands(cfg):
 
 
 def validate_options(cfg):
+    until = cfg.get("busy_until", 0)
+    if type(until) is not int or not 0 <= until <= 4102444800:
+        raise ValueError()
     if (
         cfg.get("seller_status", "unset") not in STATES_SELLER
         or cfg.get("chat_alerts", "smart") not in ALERTS
@@ -370,7 +374,16 @@ def validate_options(cfg):
         raise ValueError()
 
 
+def busy(cfg, now=None):
+    until = cfg.get("busy_until", 0)
+    return bool(
+        until and until > (datetime.now(MOSCOW).timestamp() if now is None else now)
+    )
+
+
 def is_night(cfg, now=None):
+    if busy(cfg, now):
+        return False
     state = cfg.get("seller_status", "unset")
     if state != "auto":
         return state == "sleep"
@@ -385,17 +398,29 @@ def is_night(cfg, now=None):
 
 def seller_status(cfg, now=None):
     state = cfg.get("seller_status", "unset")
+    if busy(cfg, now):
+        state = "busy"
+        label = (
+            "🟠 Занят до "
+            + datetime.fromtimestamp(cfg["busy_until"], MOSCOW).strftime("%H:%M")
+            + " МСК"
+        )
+    elif state == "vacation":
+        return STATES_SELLER[state]
+    elif state != "auto":
+        label = STATES_SELLER[state]
+    elif "work_hours" in cfg:
+        label = "🌙 Вне рабочих часов" if is_night(cfg, now) else "🟢 Рабочее время"
     if "work_hours" in cfg:
         hours = "–".join(f"{m//60:02}:{m%60:02}" for m in cfg["work_hours"])
         schedule = f"🕐 Ежедневно {hours} МСК"
-        label = (
-            STATES_SELLER[state]
-            if state != "auto"
-            else ("🌙 Вне рабочих часов" if is_night(cfg, now) else "🟢 Рабочее время")
-        )
+        if cfg["work_hours"][1] < cfg["work_hours"][0]:
+            schedule += (
+                " (до полуночи)" if not cfg["work_hours"][1] else " (до следующего дня)"
+            )
         return schedule if state == "unset" else schedule + " · " + label
     if state != "auto":
-        return STATES_SELLER[state]
+        return label
     start, end = cfg.get("night_hours", [23, 9])
     night = is_night(cfg, now)
     return (
@@ -425,6 +450,8 @@ def menu_text(cfg, key, now=None):
     if key == "welcome" and is_night(cfg, now):
         key = "night"
     body = cfg.get("menu_" + key, MENU_DEFAULTS[key])
+    if key == "welcome" and (busy(cfg, now) or cfg.get("seller_status") == "vacation"):
+        body = "👋 {user}, оставьте вопрос в чате. Ответ может занять больше времени."
     status = seller_status(cfg, now)
     if key in ("welcome", "night"):
         # Old greetings sometimes contain an entire manually pasted command list.
@@ -442,7 +469,11 @@ def menu_text(cfg, key, now=None):
         if len(body) + len(listing) + len(status) > 1440:
             body = MENU_DEFAULTS[key]
         body += "\n\n" + listing
-    if cfg.get("work_hours") or cfg.get("seller_status", "unset") != "unset":
+    if (
+        busy(cfg, now)
+        or cfg.get("work_hours")
+        or cfg.get("seller_status", "unset") != "unset"
+    ):
         body += "\n\n" + status
     return body
 
@@ -465,7 +496,8 @@ def buyer_rule(cfg, node, text, first, now=None):
             if name in commands(cfg) and name not in cfg.get("hidden", []):
                 template = commands(cfg)[name][1]
                 if name == "график" and (
-                    cfg.get("work_hours")
+                    busy(cfg, now)
+                    or cfg.get("work_hours")
                     or cfg.get("seller_status", "unset") != "unset"
                 ):
                     template = seller_status(cfg, now) + "\n" + template

@@ -227,7 +227,7 @@ def main():
     stop_event = threading.Event()
     poll_guard = PollGuard()
     from bot.shop import start
-    shop = start(orders, config.admin_id, api, stop_event)
+    shop = start(orders, config.admin_id, api, stop_event, bot_id=me["id"])
     def poll_now():
         return poll_orders_once(orders, settings, api, guard=poll_guard)
     order_thread = threading.Thread(
@@ -257,9 +257,10 @@ def main():
                     LOG.error('Блокировка обработки: %s', exc)
                     return 2
                 message = update.get('message') or {}
+                thread = message.get("message_thread_id")
                 flow = panel.message(message)
                 if flow:
-                    api.send(message['from']['id'], *flow)
+                    api.send(message['from']['id'], *flow, **({'thread':thread} if thread else {}))
                     continue
                 answer = shop.command(message) if shop else None
                 if answer is None:
@@ -284,12 +285,13 @@ def main():
                         text, buttons = response
                         chat_id = callback['from']['id']
                         try:
-                            if (callback.get('data') or '').startswith(('ui:reply:', 'ui:contact:')):
-                                api.send(chat_id, text, buttons)
+                            thread = (callback.get('message') or {}).get('message_thread_id')
+                            if (callback.get('data') or '').startswith(('ui:reply:', 'ui:contact:', 'ui:history:')):
+                                api.send(chat_id, text, buttons, **({"thread":thread} if thread else {}))
                             else:
                                 api.edit(chat_id, callback['message']['message_id'], text, buttons)
                         except (KeyError, TelegramError):
-                            api.send(chat_id, text, buttons)
+                            api.send(chat_id, text, buttons, **({"thread":thread} if thread else {}))
         except TelegramError as exc:
             LOG.warning('Telegram API: %s; повтор через 5 секунд', exc)
             time.sleep(5)
